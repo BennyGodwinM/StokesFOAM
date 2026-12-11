@@ -238,19 +238,29 @@ fn files_text(
         ("constant/momentumTransport", momentum_transport_text(model)),
         ("0/U", velocity_field_text(state, inputs, settings)),
         ("0/p", pressure_field_text(state)),
-        ("0/k", turbulence_field_text(state, "k", turbulence.k)),
-        ("0/nut", nut_field_text(state)),
+        ("0/nut", nut_field_text(state, model)),
     ];
-    files.push(match model {
-        TurbulenceModel::KEpsilon => (
-            "0/epsilon",
-            turbulence_field_text(state, "epsilon", turbulence.epsilon),
-        ),
-        TurbulenceModel::KOmegaSst => (
-            "0/omega",
-            turbulence_field_text(state, "omega", turbulence.omega),
-        ),
-    });
+    match model {
+        TurbulenceModel::KEpsilon => {
+            files.push(("0/k", turbulence_field_text(state, "k", turbulence.k)));
+            files.push((
+                "0/epsilon",
+                turbulence_field_text(state, "epsilon", turbulence.epsilon),
+            ));
+        }
+        TurbulenceModel::KOmegaSst => {
+            files.push(("0/k", turbulence_field_text(state, "k", turbulence.k)));
+            files.push((
+                "0/omega",
+                turbulence_field_text(state, "omega", turbulence.omega),
+            ));
+        }
+        // PHY-05: Spalart-Allmaras transports nuTilda only.
+        TurbulenceModel::SpalartAllmaras => files.push((
+            "0/nuTilda",
+            nu_tilda_field_text(state, inputs.kinematic_viscosity_m2ps),
+        )),
+    }
 
     files
 }
@@ -683,11 +693,17 @@ fn bounded(div_scheme: &str) -> String {
 
 fn fv_schemes_text(state: &WizardState) -> String {
     let div = bounded(&state.schemes.div_scheme);
-    let dissipation = state.schemes.turbulence_model.dissipation_field();
+    let turbulence_div: String = state
+        .schemes
+        .turbulence_model
+        .transported_fields()
+        .iter()
+        .map(|f| format!("    div(phi,{f}) {div};\n"))
+        .collect();
     format!(
         "{header}ddtSchemes\n{{\n    default steadyState;\n}}\n\n\
          gradSchemes\n{{\n    default {grad};\n}}\n\n\
-         divSchemes\n{{\n    default none;\n    div(phi,U) {div};\n    div(phi,k) {div};\n    div(phi,{dissipation}) {div};\n    div((nuEff*dev2(T(grad(U))))) Gauss linear;\n}}\n\n\
+         divSchemes\n{{\n    default none;\n    div(phi,U) {div};\n{turbulence_div}    div((nuEff*dev2(T(grad(U))))) Gauss linear;\n}}\n\n\
          laplacianSchemes\n{{\n    default {laplacian};\n}}\n\n\
          interpolationSchemes\n{{\n    default linear;\n}}\n\n\
          snGradSchemes\n{{\n    default corrected;\n}}\n\n\
@@ -702,7 +718,7 @@ fn fv_schemes_text(state: &WizardState) -> String {
 /// entered (Rust's shortest round-trip form of the parsed number), and SIMPLEC adds
 /// `consistent yes;` to the pressure-velocity loop.
 fn fv_solution_text(model: TurbulenceModel, settings: &SolverSettings) -> String {
-    let dissipation = model.dissipation_field();
+    let fields = model.transported_fields();
     let smooth = |field: &str, tolerance: &str| {
         format!(
             "    {field}\n    {{\n        solver smoothSolver;\n        smoother symGaussSeidel;\n        tolerance {tolerance};\n        relTol 0.1;\n    }}\n"
@@ -721,8 +737,12 @@ fn fv_solution_text(model: TurbulenceModel, settings: &SolverSettings) -> String
         settings.residual_u,
         settings.residual_turbulence,
     );
+    let turbulence_residuals: String = fields
+        .iter()
+        .map(|f| format!("        {f} {rt:e};\n"))
+        .collect();
     let loop_controls = format!(
-        "{{\n    nNonOrthogonalCorrectors 0;\n{consistent}    pRefCell 0;\n    pRefValue 0;\n    residualControl\n    {{\n        p {rp:e};\n        U {ru:e};\n        k {rt:e};\n        {dissipation} {rt:e};\n    }}\n}}\n"
+        "{{\n    nNonOrthogonalCorrectors 0;\n{consistent}    pRefCell 0;\n    pRefValue 0;\n    residualControl\n    {{\n        p {rp:e};\n        U {ru:e};\n{turbulence_residuals}    }}\n}}\n"
     );
     let (xp, xu, xt) = (
         settings.relaxation_p,
@@ -730,14 +750,20 @@ fn fv_solution_text(model: TurbulenceModel, settings: &SolverSettings) -> String
         settings.relaxation_turbulence,
     );
     format!(
-        "{header}solvers\n{{\n    p\n    {{\n        solver GAMG;\n        smoother GaussSeidel;\n        tolerance 1e-06;\n        relTol 0.1;\n    }}\n{u}{k}{d}}}\n\n\
+        "{header}solvers\n{{\n    p\n    {{\n        solver GAMG;\n        smoother GaussSeidel;\n        tolerance 1e-06;\n        relTol 0.1;\n    }}\n{u}{turbulence_solvers}}}\n\n\
          SIMPLE\n{loop_controls}\n\
          PIMPLE\n{loop_controls}\n\
-         relaxationFactors\n{{\n    fields\n    {{\n        p {xp};\n    }}\n    equations\n    {{\n        U {xu};\n        k {xt};\n        {dissipation} {xt};\n    }}\n}}\n",
+         relaxationFactors\n{{\n    fields\n    {{\n        p {xp};\n    }}\n    equations\n    {{\n        U {xu};\n{turbulence_relaxation}    }}\n}}\n",
         header = foam_file_header("dictionary", "fvSolution"),
         u = smooth("U", "1e-08"),
-        k = smooth("k", "1e-08"),
-        d = smooth(dissipation, "1e-08"),
+        turbulence_solvers = fields
+            .iter()
+            .map(|f| smooth(f, "1e-08"))
+            .collect::<String>(),
+        turbulence_relaxation = fields
+            .iter()
+            .map(|f| format!("        {f} {xt};\n"))
+            .collect::<String>(),
     )
 }
 
@@ -912,9 +938,38 @@ fn turbulence_field_text(state: &WizardState, field: &str, value: f64) -> String
     field_file("volScalarField", field, dims, &value.to_string(), boundary)
 }
 
-fn nut_field_text(state: &WizardState) -> String {
+/// PHY-05: Spalart-Allmaras' `nuTilda` — 3ν at the inflow (the usual fully turbulent
+/// freestream value), `inletOutlet` on outlets and freestream patches, 0 on walls.
+pub const NU_TILDA_FREESTREAM_RATIO: f64 = 3.0;
+
+fn nu_tilda_field_text(state: &WizardState, nu: f64) -> String {
+    let value = NU_TILDA_FREESTREAM_RATIO * nu;
+    let boundary = patch_boundary_entries(state, |role| {
+        match role {
+        PatchRole::Inlet => format!("        type fixedValue;\n        value uniform {value};\n"),
+        PatchRole::Outlet | PatchRole::Freestream => format!(
+            "        type inletOutlet;\n        inletValue uniform {value};\n        value uniform {value};\n"
+        ),
+        PatchRole::Wall => "        type fixedValue;\n        value uniform 0;\n".to_string(),
+    }
+    });
+    field_file(
+        "volScalarField",
+        "nuTilda",
+        "[0 2 -1 0 0 0 0]",
+        &value.to_string(),
+        boundary,
+    )
+}
+
+fn nut_field_text(state: &WizardState, model: TurbulenceModel) -> String {
+    // PHY-05: Spalart-Allmaras has no k, so its walls use Spalding's law (valid at any y+).
+    let wall = match model {
+        TurbulenceModel::SpalartAllmaras => "nutUSpaldingWallFunction",
+        TurbulenceModel::KEpsilon | TurbulenceModel::KOmegaSst => "nutkWallFunction",
+    };
     let boundary = patch_boundary_entries(state, |role| match role {
-        PatchRole::Wall => "        type nutkWallFunction;\n        value uniform 0;\n".to_string(),
+        PatchRole::Wall => format!("        type {wall};\n        value uniform 0;\n"),
         PatchRole::Inlet | PatchRole::Outlet | PatchRole::Freestream => {
             "        type calculated;\n        value uniform 0;\n".to_string()
         }
@@ -1324,8 +1379,11 @@ mod tests {
             state.schemes.turbulence_model = model;
             write_case(&dir, &state, M).expect("a fully valid state should write");
 
-            let diss = model.dissipation_field();
-            let field_files = ["U", "p", "k", "nut", diss];
+            let turbulence = model.transported_fields();
+            let field_files: Vec<&str> = ["U", "p", "nut"]
+                .into_iter()
+                .chain(turbulence.iter().copied())
+                .collect();
 
             // Every file exists and has balanced braces.
             let mut all_files: Vec<String> = [
@@ -1361,14 +1419,18 @@ mod tests {
 
             // fvSchemes: every div term simpleFoam evaluates for this model, plus wallDist.
             let schemes = read(&dir, "system/fvSchemes");
-            for term in [
+            let mut terms = vec![
                 "div(phi,U) bounded Gauss upwind;".to_string(),
-                "div(phi,k) bounded Gauss upwind;".to_string(),
-                format!("div(phi,{diss}) bounded Gauss upwind;"),
                 "div((nuEff*dev2(T(grad(U))))) Gauss linear;".to_string(),
                 "default steadyState;".to_string(),
                 "method meshWave;".to_string(),
-            ] {
+            ];
+            terms.extend(
+                turbulence
+                    .iter()
+                    .map(|f| format!("div(phi,{f}) bounded Gauss upwind;")),
+            );
+            for term in terms {
                 assert!(schemes.contains(&term), "{model:?} fvSchemes lacks {term}");
             }
 
@@ -1376,7 +1438,7 @@ mod tests {
             // relaxation for each; SIMPLE (v2406) and PIMPLE (OF11) loop controls.
             let solution = read(&dir, "system/fvSolution");
             let solvers = &solution[..solution.find("SIMPLE").unwrap()];
-            for field in ["p", "U", "k", diss] {
+            for field in ["p", "U"].iter().chain(turbulence) {
                 let at = solvers
                     .find(&format!("\n    {field}\n    {{\n"))
                     .unwrap_or_else(|| panic!("{model:?} fvSolution: no solver for {field}"));
@@ -1386,7 +1448,9 @@ mod tests {
                 assert!(block.contains("tolerance "), "{field}");
             }
             let relax = &solution[solution.find("relaxationFactors").unwrap()..];
-            for entry in ["p 0.3;", "U 0.7;", "k 0.7;", &format!("{diss} 0.7;")] {
+            let mut entries = vec!["p 0.3;".to_string(), "U 0.7;".to_string()];
+            entries.extend(turbulence.iter().map(|f| format!("{f} 0.7;")));
+            for entry in &entries {
                 assert!(relax.contains(entry), "{model:?} relaxation lacks {entry}");
             }
             assert!(solution.contains("\nSIMPLE\n{"));
@@ -1420,9 +1484,10 @@ mod tests {
                 "nut" => "[0 2 -1 0 0 0 0]",
                 "epsilon" => "[0 2 -3 0 0 0 0]",
                 "omega" => "[0 0 -1 0 0 0 0]",
+                "nuTilda" => "[0 2 -1 0 0 0 0]",
                 _ => unreachable!(),
             };
-            for f in field_files {
+            for f in field_files.iter().copied() {
                 let text = read(&dir, &format!("0/{f}"));
                 assert!(
                     text.contains(&format!("dimensions {};", expected_dims(f))),
@@ -1452,9 +1517,17 @@ mod tests {
                     .to_string()
             };
             assert_eq!(wall_type("U"), "type noSlip;");
-            assert_eq!(wall_type("k"), "type kqRWallFunction;");
-            assert_eq!(wall_type("nut"), "type nutkWallFunction;");
-            assert_eq!(wall_type(diss), format!("type {diss}WallFunction;"));
+            if model == TurbulenceModel::SpalartAllmaras {
+                // PHY-05: no k; nuTilda is 0 at the wall and nut follows Spalding's law.
+                assert_eq!(wall_type("nut"), "type nutUSpaldingWallFunction;");
+                assert_eq!(wall_type("nuTilda"), "type fixedValue;");
+                assert!(!dir.join("0/k").exists(), "no k for Spalart-Allmaras");
+            } else {
+                assert_eq!(wall_type("k"), "type kqRWallFunction;");
+                assert_eq!(wall_type("nut"), "type nutkWallFunction;");
+                let diss = turbulence[1];
+                assert_eq!(wall_type(diss), format!("type {diss}WallFunction;"));
+            }
             let u = read(&dir, "0/U");
             assert!(boundary_entry(&u, "inlet")
                 .unwrap()
@@ -1467,11 +1540,19 @@ mod tests {
                 .contains("type fixedValue;"));
 
             // Derived inflow turbulence (U = 20 m/s, I = 5 %, L = 0.01 m, C_mu = 0.09).
+            if model == TurbulenceModel::SpalartAllmaras {
+                // PHY-05: nuTilda = 3 nu (nu = 1.5e-5).
+                assert_close(internal_value(&read(&dir, "0/nuTilda")), 4.5e-5, "nuTilda");
+                let _ = std::fs::remove_dir_all(&dir);
+                continue;
+            }
+            let diss = turbulence[1];
             let k = 1.5 * (20.0_f64 * 0.05).powi(2);
             assert_close(internal_value(&read(&dir, "0/k")), k, "k");
             let expected_diss = match model {
                 TurbulenceModel::KEpsilon => 0.09_f64.powf(0.75) * k.powf(1.5) / 0.01,
                 TurbulenceModel::KOmegaSst => k.sqrt() / (0.09_f64.powf(0.25) * 0.01),
+                TurbulenceModel::SpalartAllmaras => unreachable!("checked above"),
             };
             assert_close(
                 internal_value(&read(&dir, &format!("0/{diss}"))),
@@ -1481,6 +1562,36 @@ mod tests {
 
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// PHY-05: a Spalart-Allmaras case passes the same pre-run check every run start makes
+    /// (PHY-23): every field the model reads (U, p, nuTilda, nut) exists with an entry for every
+    /// patch.
+    #[test]
+    fn test_phy_05_spalart_allmaras_case_passes_the_pre_run_check() {
+        let dir = meshed_case_dir("phy05-sa");
+        // The pre-run check reads the mesh's patches.
+        std::fs::create_dir_all(dir.join("constant/polyMesh")).unwrap();
+        let mut boundary =
+            String::from("FoamFile { class polyBoundaryMesh; object boundary; }\n5\n(\n");
+        for (name, t, _) in MESH {
+            boundary.push_str(&format!("    {name}\n    {{\n        type {t};\n        nFaces 1;\n        startFace 0;\n    }}\n"));
+        }
+        boundary.push_str(")\n");
+        std::fs::write(dir.join("constant/polyMesh/boundary"), boundary).unwrap();
+        let mut state = valid_state();
+        state.schemes.turbulence_model = TurbulenceModel::SpalartAllmaras;
+        write_case(&dir, &state, M).unwrap();
+        let problems = crate::preflight::check_case(&dir);
+        assert!(problems.is_empty(), "{problems:?}");
+        // And the check does read nuTilda: without it, the case is refused.
+        std::fs::remove_file(dir.join("0/nuTilda")).unwrap();
+        let problems = crate::preflight::check_case(&dir);
+        assert!(
+            problems.iter().any(|p| p.message.contains("0/nuTilda")),
+            "{problems:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Analytical check of the documented inflow-turbulence formulas (k = 1.5 (U I)^2,

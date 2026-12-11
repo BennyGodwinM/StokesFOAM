@@ -235,24 +235,33 @@ impl PatchAssignment {
 pub enum TurbulenceModel {
     KEpsilon,
     KOmegaSst,
+    /// PHY-05: the one-equation Spalart-Allmaras model (transports `nuTilda`).
+    SpalartAllmaras,
 }
 
 impl TurbulenceModel {
-    pub const ALL: [TurbulenceModel; 2] = [TurbulenceModel::KEpsilon, TurbulenceModel::KOmegaSst];
+    pub const ALL: [TurbulenceModel; 3] = [
+        TurbulenceModel::KEpsilon,
+        TurbulenceModel::KOmegaSst,
+        TurbulenceModel::SpalartAllmaras,
+    ];
 
     /// The OpenFOAM model name (`RASModel` / `model` entry).
     pub fn name(&self) -> &'static str {
         match self {
             TurbulenceModel::KEpsilon => "kEpsilon",
             TurbulenceModel::KOmegaSst => "kOmegaSST",
+            TurbulenceModel::SpalartAllmaras => "SpalartAllmaras",
         }
     }
 
-    /// The model's second transported turbulence field besides `k`.
-    pub fn dissipation_field(&self) -> &'static str {
+    /// The turbulence fields the model transports (each gets a `0/` file, a solver, a
+    /// divergence scheme, a residual target and a relaxation factor).
+    pub fn transported_fields(&self) -> &'static [&'static str] {
         match self {
-            TurbulenceModel::KEpsilon => "epsilon",
-            TurbulenceModel::KOmegaSst => "omega",
+            TurbulenceModel::KEpsilon => &["k", "epsilon"],
+            TurbulenceModel::KOmegaSst => &["k", "omega"],
+            TurbulenceModel::SpalartAllmaras => &["nuTilda"],
         }
     }
 }
@@ -1132,11 +1141,11 @@ impl WizardState {
             None
         };
         let residual_fields = choices.residuals.then(|| {
-            let dissipation = match self.schemes.turbulence_model {
-                TurbulenceModel::KEpsilon => "epsilon",
-                TurbulenceModel::KOmegaSst => "omega",
-            };
-            ["p", "U", "k", dissipation].map(str::to_string).to_vec()
+            ["p", "U"]
+                .iter()
+                .chain(self.schemes.turbulence_model.transported_fields())
+                .map(|f| f.to_string())
+                .collect()
         });
         let surface_patches = if choices.surface_sampling {
             let walls: Vec<String> = self
