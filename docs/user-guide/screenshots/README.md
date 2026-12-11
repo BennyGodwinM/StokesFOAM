@@ -93,10 +93,9 @@ points of the 1600 x 1000 window); a unit test checks names and that crops fit.
 - **Window chrome.** The captured window has no title bar, and on Linux the native (Win32) menu
   bar is not attached, so File / Edit / View / Help are not in the pictures. Show them from a real
   Windows session if the guide needs them.
-- **`s06-history-rollback-dialog` is missing** until the "Roll back to here" action (epic
-  czhzI0d) is in the History & Trust table. The shot looks for that button and reports `MISSING`
-  without it; rerun the script after the merge and the picture appears. `s06-history-dependency-dialog`
-  (the suppress conflict dialog) exists today.
+- **`s06-history-rollback-dialog` (to capture).** The "Roll back to here" action (epic czhzI0d)
+  is now in the History & Trust table, but the picture has not been captured yet. Chapter 25
+  references it; rerun the script to produce it. `s06-history-dependency-dialog` exists.
 - **Viewport depth.** The wgpu viewport has no depth buffer (issue #121), so triangles overwrite
   in drawing order and hidden faces can show through. The demo wing's triangles are pre-sorted
   far-to-near for the default camera so the picture is shaded correctly either way; it will not
