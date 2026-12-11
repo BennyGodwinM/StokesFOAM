@@ -80,6 +80,19 @@ pub enum ScreenState {
 /// The file "View log" writes in the case folder (issue #151: banners name it from here).
 pub const MESH_RUN_LOG_FILE: &str = "mesh-run.log";
 
+/// MSH-33: one check's failed cells in the colour map.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HighlightLayer {
+    pub check_name: String,
+    pub colour: crate::theme::Rgb,
+    pub highlight: CellHighlight,
+}
+
+/// MSH-33: the colour map switch and the cell-set choice.
+pub const COLOUR_BY_CHECK_LABEL: &str = "Colour failed cells by check";
+pub const CELL_SET_LABEL: &str = "Cell set";
+pub const NO_CELL_SET: &str = "None";
+
 pub struct MeshWorkspace {
     pub state: ScreenState,
     pub error: Option<ErrorBanner>,
@@ -122,6 +135,13 @@ pub struct MeshWorkspace {
     /// Why the selected failed check's cells can't be highlighted (shown instead of silently
     /// highlighting nothing).
     pub highlight_problem: Option<String>,
+    /// MSH-33: every failed check's cells at once, each check in its own colour (empty while
+    /// the colour map is off).
+    pub highlight_layers: Vec<HighlightLayer>,
+    /// MSH-33: the cell or face set under `constant/polyMesh/sets/` chosen in "Cell set".
+    pub selected_set: Option<String>,
+    /// MSH-33: the sets "Cell set" offers, read once per mesh run (`None` = not read yet).
+    available_sets: Option<Vec<String>>,
     /// The last run's `constant/polyMesh` topology, read on first need.
     topology: Option<Arc<PolyTopology>>,
 
@@ -223,6 +243,9 @@ impl Default for MeshWorkspace {
             s01_banner: None,
             highlight: None,
             highlight_problem: None,
+            highlight_layers: Vec::new(),
+            selected_set: None,
+            available_sets: None,
             topology: None,
             mesh_settings: MeshSettings::default(),
             resolution: ResolutionPanel::default(),
@@ -429,6 +452,9 @@ impl MeshWorkspace {
         self.highlighted_check = None;
         self.highlight = None;
         self.highlight_problem = None;
+        self.highlight_layers.clear();
+        self.selected_set = None;
+        self.available_sets = None;
         self.topology = None;
         self.suggested_fix = None;
         self.suggested_fix_problem = None;
@@ -911,6 +937,8 @@ impl MeshWorkspace {
     pub fn toggle_highlighted_check(&mut self, index: usize) -> Vec<usize> {
         self.highlight = None;
         self.highlight_problem = None;
+        self.highlight_layers.clear();
+        self.selected_set = None;
         if self.highlighted_check == Some(index) {
             self.highlighted_check = None;
             return Vec::new();
@@ -949,6 +977,113 @@ impl MeshWorkspace {
                 Vec::new()
             }
         }
+    }
+
+    /// MSH-33: switches the colour map of failed cells on (every failed check's cells, each check
+    /// in its own colour; a cell that failed several checks takes the first one's) or off.
+    /// Returns how many cells are coloured. Clears a single-check or cell-set highlight.
+    pub fn set_colour_by_check(&mut self, on: bool) -> usize {
+        self.highlight = None;
+        self.highlight_problem = None;
+        self.highlight_layers.clear();
+        self.highlighted_check = None;
+        self.selected_set = None;
+        if !on {
+            return 0;
+        }
+        let checks = self.checks().to_vec();
+        let groups = meshing::poly_topology::disjoint_failed_cell_groups(&checks);
+        if groups.is_empty() {
+            self.highlight_problem = Some(
+                "No failed check recorded individual cells, so there is nothing to colour. See \
+                 the log."
+                    .to_string(),
+            );
+            return 0;
+        }
+        let topology = match self.topology() {
+            Ok(t) => t,
+            Err(e) => {
+                self.highlight_problem = Some(format!(
+                    "The mesh could not be read to colour its cells: {e}. Re-mesh, then try \
+                     again."
+                ));
+                return 0;
+            }
+        };
+        for (slot, (index, cells)) in groups.into_iter().enumerate() {
+            let colour = crate::theme::FAILED_METRIC_COLOURS
+                [slot % crate::theme::FAILED_METRIC_COLOURS.len()];
+            self.highlight_layers.push(HighlightLayer {
+                check_name: checks[index].name.clone(),
+                colour,
+                highlight: topology.highlight_cells(&cells),
+            });
+        }
+        self.highlight_layers
+            .iter()
+            .map(|l| l.highlight.cells.len())
+            .sum()
+    }
+
+    /// MSH-33: the cell and face sets "Cell set" offers — checkMesh's failure sets and any made
+    /// with topoSet — read from the case once per mesh run.
+    pub fn available_sets(&mut self) -> &[String] {
+        if self.available_sets.is_none() {
+            self.available_sets = Some(meshing::poly_topology::list_sets(&self.case_dir));
+        }
+        self.available_sets.as_deref().unwrap_or(&[])
+    }
+
+    /// MSH-33: highlights exactly the cells of the set `name` (a face set's faces map to their
+    /// cells), or clears the selection with `None`. Returns the highlighted cells.
+    pub fn select_cell_set(&mut self, name: Option<String>) -> Vec<usize> {
+        self.highlight = None;
+        self.highlight_problem = None;
+        self.highlight_layers.clear();
+        self.highlighted_check = None;
+        self.selected_set = name.clone();
+        let Some(name) = name else {
+            return Vec::new();
+        };
+        let result = self.topology().and_then(|t| {
+            meshing::poly_topology::cells_of_named_set(&self.case_dir, &t, &name)
+                .map(|cells| t.highlight_cells(&cells))
+        });
+        match result {
+            Ok(highlight) => {
+                let cells = highlight.cells.clone();
+                self.highlight = Some(highlight);
+                cells
+            }
+            Err(e) => {
+                self.highlight_problem = Some(format!(
+                    "The set '{name}' could not be shown: {e}. See the log."
+                ));
+                Vec::new()
+            }
+        }
+    }
+
+    /// What the viewport draws over the mesh: the colour map's layers, or the one highlight in
+    /// the highlight colour.
+    pub fn highlight_overlays(&self) -> Vec<(&TriangleMesh, [f32; 3])> {
+        if !self.highlight_layers.is_empty() {
+            return self
+                .highlight_layers
+                .iter()
+                .map(|l| (&l.highlight.mesh, crate::theme::rgb_f32(l.colour)))
+                .collect();
+        }
+        self.highlight
+            .iter()
+            .map(|h| {
+                (
+                    &h.mesh,
+                    crate::theme::rgb_f32(crate::theme::DARK.mesh_highlight),
+                )
+            })
+            .collect()
     }
 
     /// TOR-02-tJ0k0k0: applies the suggested fix's settings change, so the next mesh run's
@@ -1413,6 +1548,63 @@ impl MeshWorkspace {
         action
     }
 
+    /// MSH-33: "Colour failed cells by check" with its legend (a swatch, the check, and its cell
+    /// count per colour), and the "Cell set" choice of any set under `constant/polyMesh/sets/`.
+    fn render_cell_colour_controls(&mut self, ui: &mut egui::Ui) {
+        let mut on = !self.highlight_layers.is_empty();
+        if ui.checkbox(&mut on, COLOUR_BY_CHECK_LABEL).changed() {
+            self.set_colour_by_check(on);
+        }
+        for layer in &self.highlight_layers {
+            ui.horizontal(|ui| {
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                ui.painter()
+                    .rect_filled(rect, 2.0, crate::theme::color32(layer.colour));
+                ui.label(format!(
+                    "{}: {} cells",
+                    layer.check_name,
+                    layer.highlight.cells.len()
+                ));
+            });
+        }
+        if self.highlight_layers.len() > 1 {
+            ui.weak("A cell that failed more than one check shows the first check's colour.");
+        }
+        let sets = self.available_sets().to_vec();
+        let label = ui.label(CELL_SET_LABEL);
+        let mut chosen = self.selected_set.clone();
+        let mut changed = false;
+        egui::ComboBox::from_id_source("mesh_check_cell_set")
+            .selected_text(chosen.clone().unwrap_or_else(|| NO_CELL_SET.to_string()))
+            .show_ui(ui, |ui| {
+                changed |= crate::widgets::selectable::selectable_value(
+                    ui,
+                    &mut chosen,
+                    None,
+                    NO_CELL_SET,
+                )
+                .changed();
+                for name in &sets {
+                    changed |= crate::widgets::selectable::selectable_value(
+                        ui,
+                        &mut chosen,
+                        Some(name.clone()),
+                        name,
+                    )
+                    .changed();
+                }
+            })
+            .response
+            .labelled_by(label.id);
+        if sets.is_empty() {
+            ui.weak("No cell or face sets in this case.");
+        }
+        if changed {
+            self.select_cell_set(chosen);
+        }
+    }
+
     fn render_populated_body(&mut self, ui: &mut egui::Ui, action: &mut PopulatedAction) {
         let checks = self.checks().to_vec();
         egui::Grid::new("mesh_check_table")
@@ -1462,6 +1654,7 @@ impl MeshWorkspace {
         if let Some(index) = action.row_clicked {
             self.toggle_highlighted_check(index);
         }
+        self.render_cell_colour_controls(ui);
         if let Some(highlight) = &self.highlight {
             ui.label(format!(
                 "Highlighting {} failed cells in the viewport.",
@@ -2599,6 +2792,99 @@ pub(crate) mod tests {
     }
 
     // ---- TOR-02-Yo3vqyT -----------------------------------------------------------------
+
+    /// MSH-33 — Given a mesh with 3 failed checks, When the user checks "Colour failed cells by
+    /// check", Then every failed check's cells are drawn in its own colour, with a legend naming
+    /// the check and its cell count; When the user then chooses the checkMesh set "skewFaces" in
+    /// "Cell set", Then exactly the cells of the Skewness failure set are highlighted (MSH-33.1)
+    /// and the colour map is off.
+    #[test]
+    fn test_msh_33_colour_map_by_check_and_cell_set_selection() {
+        let ctx = egui::Context::default();
+        let mut ws = workspace();
+        let dir = ws.case_dir.clone();
+        ws.begin_mesh(
+            &test_mesh(),
+            &unit_domain(),
+            &[],
+            &named_patches(),
+            &test_install(),
+            None,
+            || Box::new(failing_checkmesh_backend()),
+        );
+        wait_for_run(&mut ws);
+        let names: Vec<String> = ws
+            .checks()
+            .iter()
+            .filter(|c| !c.passed)
+            .map(|c| c.name.clone())
+            .collect();
+        assert_eq!(names.len(), 3);
+
+        let now = Instant::now();
+        screen_frame(&ctx, &mut ws, vec![], now, &dir);
+        let (output, _) = screen_frame(&ctx, &mut ws, vec![], now, &dir);
+        click_text(&ctx, &mut ws, &output, COLOUR_BY_CHECK_LABEL, now, &dir);
+        let layers = ws.highlight_layers.clone();
+        assert_eq!(
+            layers
+                .iter()
+                .map(|l| l.highlight.cells.clone())
+                .collect::<Vec<_>>(),
+            vec![vec![0, 1], vec![3, 4], vec![5]]
+        );
+        for (i, layer) in layers.iter().enumerate() {
+            assert_eq!(layer.check_name, names[i]);
+            assert_eq!(layer.colour, crate::theme::FAILED_METRIC_COLOURS[i]);
+        }
+        let (after, _) = screen_frame(&ctx, &mut ws, vec![], now, &dir);
+        let texts = text_list(&after);
+        for layer in &layers {
+            let line = format!(
+                "{}: {} cells",
+                layer.check_name,
+                layer.highlight.cells.len()
+            );
+            assert!(texts.contains(&line), "{line}: {texts:?}");
+        }
+        // The viewport draws each layer's triangles in that layer's colour.
+        let overlays = ws.highlight_overlays();
+        let vertex_data = crate::viewport::build_vertex_data_with_overlays(&test_mesh(), &overlays);
+        for layer in &layers {
+            let colour = crate::theme::rgb_f32(layer.colour);
+            let n = vertex_data.iter().filter(|v| v.color == colour).count();
+            assert_eq!(
+                n,
+                layer.highlight.mesh.triangles.len() * 3,
+                "{}",
+                layer.check_name
+            );
+        }
+
+        assert_eq!(
+            ws.available_sets(),
+            ["highAspectRatioCells", "nonOrthoFaces", "skewFaces"]
+        );
+        let skew = ws
+            .checks()
+            .iter()
+            .find(|c| c.name == names[1])
+            .unwrap()
+            .failed_cells
+            .clone();
+        let cells = ws.select_cell_set(Some("skewFaces".to_string()));
+        assert_eq!(cells, skew);
+        assert_eq!(ws.highlight.as_ref().unwrap().cells, vec![3, 4]);
+        assert!(ws.highlight_layers.is_empty());
+        assert_eq!(ws.highlight_overlays().len(), 1);
+        let (after, _) = screen_frame(&ctx, &mut ws, vec![], now, &dir);
+        assert!(
+            text_list(&after).contains(&"Highlighting 2 failed cells in the viewport.".to_string())
+        );
+        assert!(ws.select_cell_set(None).is_empty());
+        assert!(ws.highlight.is_none());
+        let _ = std::fs::remove_dir_all(&ws.case_dir);
+    }
 
     /// TOR-02-Yo3vqyT: Given a mesh with 3 failed checks, When the user clicks the "Skewness"
     /// failed-check row, Then the viewport highlights exactly the cells that failed skewness

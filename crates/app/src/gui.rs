@@ -3353,10 +3353,13 @@ impl StokesFoamApp {
             if let Some(mesh) = &self.geometry.imported_mesh {
                 self.viewport.set_mesh(mesh);
                 self.viewport
-                    .set_highlight_overlay(mesh, self.mesh.highlight.as_ref().map(|h| &h.mesh));
+                    .set_highlight_overlays(mesh, &self.mesh.highlight_overlays());
             }
             self.viewport.ui(ui, render_state);
-            ui.label("Click a failed check below to highlight its cells above.");
+            ui.label(
+                "Click a failed check below to highlight its cells above, colour every failed \
+                 cell by check, or choose a cell set.",
+            );
         }
         let action = self.mesh.render_screen(ui, Instant::now());
         if action.start_mesh {
