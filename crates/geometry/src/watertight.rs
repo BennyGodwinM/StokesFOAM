@@ -2,7 +2,7 @@
 //! triangle) and groups them into loops. TOR-01-aTvQGp0.
 
 use crate::mesh::TriangleMesh;
-use std::collections::HashMap;
+use parallel::prelude::*;
 
 /// One open-edge loop: the ordered vertex indices walking its boundary.
 ///
@@ -15,47 +15,96 @@ pub struct OpenEdgeLoop {
     pub closed: bool,
 }
 
-fn edge_key(a: u32, b: u32) -> (u32, u32) {
-    if a < b {
-        (a, b)
+/// Below this many triangles the edge list is built and sorted on the calling thread.
+const MIN_PARALLEL_TRIANGLES: usize = 32 * 1024;
+
+/// An undirected edge as one sortable number: the smaller vertex index in the high half.
+fn edge_key(a: u32, b: u32) -> u64 {
+    let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+    (u64::from(lo) << 32) | u64::from(hi)
+}
+
+/// Every edge that belongs to exactly one triangle, as `(lo, hi)` vertex pairs in ascending
+/// order. Counting is by sorting the `3 * triangles` edge keys (a parallel sort for a large
+/// mesh) and keeping the runs of length one — no hash table, and a deterministic order.
+fn boundary_edges(mesh: &TriangleMesh) -> Vec<(u32, u32)> {
+    let triangles = &mesh.triangles;
+    let mut keys: Vec<u64> = vec![0; triangles.len() * 3];
+    let fill = |tris: &[[u32; 3]], out: &mut [u64]| {
+        for (tri, slot) in tris.iter().zip(out.chunks_exact_mut(3)) {
+            for i in 0..3 {
+                slot[i] = edge_key(tri[i], tri[(i + 1) % 3]);
+            }
+        }
+    };
+    if parallel::worth_parallel_over(triangles.len(), MIN_PARALLEL_TRIANGLES) {
+        parallel::install(|| {
+            let chunk = parallel::balanced_chunk_len(triangles.len(), 4096);
+            triangles
+                .par_chunks(chunk)
+                .zip(keys.par_chunks_mut(chunk * 3))
+                .for_each(|(tris, out)| fill(tris, out));
+            keys.par_sort_unstable();
+        });
     } else {
-        (b, a)
+        fill(triangles, &mut keys);
+        keys.sort_unstable();
     }
+
+    let mut edges = Vec::new();
+    let mut i = 0;
+    while i < keys.len() {
+        let key = keys[i];
+        let mut j = i + 1;
+        while j < keys.len() && keys[j] == key {
+            j += 1;
+        }
+        if j == i + 1 {
+            edges.push(((key >> 32) as u32, key as u32));
+        }
+        i = j;
+    }
+    edges
 }
 
 /// Finds every open-edge loop in the mesh. An edge shared by exactly one triangle is a boundary
 /// edge; boundary edges are grouped into loops by connectivity (two boundary edges are in the
 /// same loop if they share a vertex, transitively).
 pub fn open_edge_loops(mesh: &TriangleMesh) -> Vec<OpenEdgeLoop> {
-    let mut edge_count: HashMap<(u32, u32), u32> = HashMap::new();
-    for tri in &mesh.triangles {
-        for i in 0..3 {
-            let a = tri[i];
-            let b = tri[(i + 1) % 3];
-            *edge_count.entry(edge_key(a, b)).or_insert(0) += 1;
-        }
-    }
-
-    let boundary_edges: Vec<(u32, u32)> = edge_count
-        .into_iter()
-        .filter(|&(_, count)| count == 1)
-        .map(|(edge, _)| edge)
-        .collect();
+    let boundary_edges = boundary_edges(mesh);
 
     // Adjacency: vertex -> the indices (into `boundary_edges`) of the boundary edges touching
-    // it, built once. Each vertex also gets a cursor into its own list that only ever moves
-    // forward, skipping consumed edges in place rather than removing them. Every boundary edge
-    // is skipped past at most twice in total (once from each endpoint's cursor) regardless of
-    // how many times its vertex is otherwise visited, so a vertex where many boundary edges
-    // meet (a degenerate or crafted input) can't force the walk past O(E) total work — unlike a
-    // hash-set `remove`/iterate approach, whose worst-case cost depends on the table's internal
-    // layout after many removals.
-    let mut adjacency: HashMap<u32, Vec<usize>> = HashMap::new();
+    // it, built once as `(vertex, edge)` pairs sorted by vertex. Each vertex also gets a cursor
+    // into its own run that only ever moves forward, skipping consumed edges in place rather
+    // than removing them. Every boundary edge is skipped past at most twice in total (once from
+    // each endpoint's cursor) regardless of how many times its vertex is otherwise visited, so
+    // a vertex where many boundary edges meet (a degenerate or crafted input) can't force the
+    // walk past O(E) total work.
+    let mut incident: Vec<(u32, u32)> = Vec::with_capacity(boundary_edges.len() * 2);
     for (i, &(a, b)) in boundary_edges.iter().enumerate() {
-        adjacency.entry(a).or_default().push(i);
-        adjacency.entry(b).or_default().push(i);
+        incident.push((a, i as u32));
+        incident.push((b, i as u32));
     }
-    let mut cursor: HashMap<u32, usize> = HashMap::new();
+    if parallel::worth_parallel_over(incident.len(), MIN_PARALLEL_TRIANGLES) {
+        parallel::install(|| incident.par_sort_unstable());
+    } else {
+        incident.sort_unstable();
+    }
+    // `groups[g]` = (vertex, first position in `incident`); a group ends where the next starts.
+    let mut groups: Vec<(u32, usize)> = Vec::new();
+    for (pos, &(vertex, _)) in incident.iter().enumerate() {
+        if groups.last().is_none_or(|&(v, _)| v != vertex) {
+            groups.push((vertex, pos));
+        }
+    }
+    let group_of =
+        |vertex: u32| -> Option<usize> { groups.binary_search_by_key(&vertex, |&(v, _)| v).ok() };
+    let group_end = |g: usize| {
+        groups
+            .get(g + 1)
+            .map_or(incident.len(), |&(_, start)| start)
+    };
+    let mut cursor: Vec<usize> = groups.iter().map(|&(_, start)| start).collect();
 
     // A simple hole's boundary touches exactly two boundary edges at every vertex. A vertex
     // touched by more than two (or by one) is a non-manifold junction — e.g. two separate holes
@@ -63,27 +112,22 @@ pub fn open_edge_loops(mesh: &TriangleMesh) -> Vec<OpenEdgeLoop> {
     // continues which loop. Walking through such a vertex by picking an arbitrary unconsumed
     // edge would splice unrelated loops together and silently hand repair() a bogus ring to
     // fan-triangulate. `degree` lets the walk stop at a junction instead of guessing.
-    let degree = |v: u32| -> usize { adjacency.get(&v).map(|e| e.len()).unwrap_or(0) };
+    let degree = |v: u32| -> usize { group_of(v).map_or(0, |g| group_end(g) - groups[g].1) };
 
     // Advances `vertex`'s cursor past any already-consumed edges and returns the next
     // unconsumed edge index touching it, or `None` if it has none left.
-    fn next_unconsumed_edge(
-        vertex: u32,
-        adjacency: &HashMap<u32, Vec<usize>>,
-        cursor: &mut HashMap<u32, usize>,
-        consumed: &[bool],
-    ) -> Option<usize> {
-        let edges = adjacency.get(&vertex)?;
-        let pos = cursor.entry(vertex).or_insert(0);
-        while *pos < edges.len() {
-            let idx = edges[*pos];
+    let next_unconsumed_edge = |vertex: u32, cursor: &mut [usize], consumed: &[bool]| {
+        let g = group_of(vertex)?;
+        let end = group_end(g);
+        while cursor[g] < end {
+            let idx = incident[cursor[g]].1 as usize;
             if !consumed[idx] {
                 return Some(idx);
             }
-            *pos += 1;
+            cursor[g] += 1;
         }
         None
-    }
+    };
 
     let mut consumed = vec![false; boundary_edges.len()];
     let mut loops = Vec::new();
@@ -109,7 +153,7 @@ pub fn open_edge_loops(mesh: &TriangleMesh) -> Vec<OpenEdgeLoop> {
         // short, unclosed loop rather than guessed at.
         if degree(start_a) == 2 && degree(start_b) == 2 {
             loop {
-                let next_idx = next_unconsumed_edge(current, &adjacency, &mut cursor, &consumed);
+                let next_idx = next_unconsumed_edge(current, &mut cursor, &consumed);
                 match next_idx {
                     Some(idx) => {
                         consumed[idx] = true;
@@ -246,5 +290,55 @@ mod tests {
                 loop_
             );
         }
+    }
+
+    /// The sort-based boundary-edge finder agrees with a plain hash-map edge count on a mesh
+    /// large enough to take the parallel path, with holes punched at scattered places, and the
+    /// loops it reports cover exactly those edges.
+    #[test]
+    fn test_boundary_edges_match_a_hash_map_count_on_a_large_holed_mesh() {
+        let mut mesh = crate::fixtures::uv_sphere(150, 300);
+        assert!(mesh.triangles.len() > MIN_PARALLEL_TRIANGLES);
+        // Remove a scattering of single triangles and one run of neighbours.
+        let mut keep = vec![true; mesh.triangles.len()];
+        for i in (1000..mesh.triangles.len()).step_by(9973) {
+            keep[i] = false;
+        }
+        for flag in keep.iter_mut().skip(20_000).take(7) {
+            *flag = false;
+        }
+        let mut flags = keep.iter();
+        mesh.triangles.retain(|_| *flags.next().unwrap());
+
+        let mut counts: std::collections::HashMap<(u32, u32), u32> =
+            std::collections::HashMap::new();
+        for tri in &mesh.triangles {
+            for i in 0..3 {
+                let (a, b) = (tri[i], tri[(i + 1) % 3]);
+                *counts.entry((a.min(b), a.max(b))).or_default() += 1;
+            }
+        }
+        let mut expected: Vec<(u32, u32)> = counts
+            .into_iter()
+            .filter_map(|(e, n)| (n == 1).then_some(e))
+            .collect();
+        expected.sort_unstable();
+        assert!(!expected.is_empty());
+        assert_eq!(boundary_edges(&mesh), expected);
+
+        let loops = open_edge_loops(&mesh);
+        let mut covered: Vec<(u32, u32)> = Vec::new();
+        for l in &loops {
+            let n = l.vertices.len();
+            let edge_count = if l.closed { n } else { n - 1 };
+            for i in 0..edge_count {
+                let (a, b) = (l.vertices[i], l.vertices[(i + 1) % n]);
+                covered.push((a.min(b), a.max(b)));
+            }
+        }
+        covered.sort_unstable();
+        assert_eq!(covered, expected);
+        // Deterministic: a second run reports the identical loops.
+        assert_eq!(open_edge_loops(&mesh), loops);
     }
 }

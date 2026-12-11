@@ -2,6 +2,7 @@
 //! TOR-01-38BVSPM / TOR-01-HVR247g.
 
 use crate::mesh::TriangleMesh;
+use parallel::prelude::*;
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Patch {
@@ -34,15 +35,28 @@ pub fn faces_in_box(
     min: [f32; 2],
     max: [f32; 2],
 ) -> Vec<u32> {
-    mesh.triangles
-        .iter()
-        .enumerate()
-        .filter_map(|(i, tri)| {
-            let c = mesh.triangle_centroid(tri);
-            let (u, v) = (c[u_axis], c[v_axis]);
-            (u >= min[0] && u <= max[0] && v >= min[1] && v <= max[1]).then_some(i as u32)
+    let inside = |(i, tri): (usize, &[u32; 3])| {
+        let c = mesh.triangle_centroid(tri);
+        let (u, v) = (c[u_axis], c[v_axis]);
+        (u >= min[0] && u <= max[0] && v >= min[1] && v <= max[1]).then_some(i as u32)
+    };
+    if parallel::worth_parallel(mesh.triangles.len()) {
+        // An indexed parallel iterator collects in index order, so the faces come back in the
+        // same ascending order as the serial scan.
+        parallel::install(|| {
+            mesh.triangles
+                .par_iter()
+                .enumerate()
+                .filter_map(inside)
+                .collect()
         })
-        .collect()
+    } else {
+        mesh.triangles
+            .iter()
+            .enumerate()
+            .filter_map(inside)
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -89,5 +103,30 @@ mod tests {
         patches.name_patch(&box_selected, "wing");
         assert_eq!(patches.patches.len(), 1);
         assert_eq!(patches.patches[0].face_indices.len(), 50);
+    }
+
+    /// The parallel box select returns the same faces, in the same ascending order, as a plain
+    /// serial filter over a mesh large enough to be scanned in parallel.
+    #[test]
+    fn test_box_select_on_a_large_mesh_matches_a_serial_filter() {
+        let mesh = crate::fixtures::uv_sphere(200, 400);
+        assert!(mesh.triangles.len() > parallel::MIN_PARALLEL_ELEMENTS);
+        for (min, max) in [
+            ([-0.5, -0.5], [0.5, 0.5]),
+            ([0.0, -2.0], [2.0, 2.0]),
+            ([5.0, 5.0], [6.0, 6.0]),
+        ] {
+            let expected: Vec<u32> = mesh
+                .triangles
+                .iter()
+                .enumerate()
+                .filter(|(_, tri)| {
+                    let c = mesh.triangle_centroid(tri);
+                    c[0] >= min[0] && c[0] <= max[0] && c[1] >= min[1] && c[1] <= max[1]
+                })
+                .map(|(i, _)| i as u32)
+                .collect();
+            assert_eq!(faces_in_box(&mesh, 0, 1, min, max), expected);
+        }
     }
 }
