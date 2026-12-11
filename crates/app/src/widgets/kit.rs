@@ -24,7 +24,7 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
 }
 
 fn rgb_with_alpha(c: theme::Rgb, alpha: f32) -> Color32 {
-    color32(c).gamma_multiply(alpha)
+    color32(c).gamma_multiply(alpha.clamp(0.0, 1.0))
 }
 
 /// The keyboard focus ring: a 2 px accent outline `FOCUS_OFFSET` outside the control; it grows

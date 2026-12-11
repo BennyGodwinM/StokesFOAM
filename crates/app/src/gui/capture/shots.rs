@@ -582,8 +582,8 @@ fn s06_populated(st: &mut Stage) -> Result<Outcome, String> {
     Ok(Outcome::Ready)
 }
 
-/// "Roll back to here" and its confirmation belong to epic czhzI0d, whose screen is built
-/// separately: until the History & Trust table offers it, this shot is reported as missing.
+/// "Roll back to here" and its confirmation (epic czhzI0d). The newest change has nothing to
+/// roll back to, so the shot rolls back to the first one: the `domain` patch's role.
 fn s06_rollback_dialog(st: &mut Stage) -> Result<Outcome, String> {
     const ROLL_BACK: &str = "Roll back to here";
     st.solved_case()?;
@@ -594,7 +594,7 @@ fn s06_rollback_dialog(st: &mut Stage) -> Result<Outcome, String> {
             "this build's History & Trust table has no \"{ROLL_BACK}\" action"
         )));
     }
-    st.click_field_button("Patch role (wing)", ROLL_BACK)?;
+    st.click_field_button("Patch role (domain)", ROLL_BACK)?;
     st.settle_screen()?;
     Ok(Outcome::Ready)
 }
@@ -881,9 +881,16 @@ impl Stage<'_> {
             .find(|(t, _)| t == field)
             .map(|(_, r)| *r)
             .ok_or_else(|| format!("no change of '{field}' is on screen"))?;
+        // The row's actions can sit on their own line inside the row: take the nearest one
+        // within a row's height of the field's text.
         let button = all
             .iter()
-            .find(|(t, r)| t == label && (r.center().y - row.center().y).abs() < 4.0)
+            .filter(|(t, r)| t == label && (r.center().y - row.center().y).abs() < 40.0)
+            .min_by(|(_, a), (_, b)| {
+                let da = (a.center().y - row.center().y).abs();
+                let db = (b.center().y - row.center().y).abs();
+                da.total_cmp(&db)
+            })
             .map(|(_, r)| *r)
             .ok_or_else(|| format!("the change of '{field}' has no '{label}' button"))?;
         let pos = button.center();
