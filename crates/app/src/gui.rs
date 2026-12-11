@@ -369,6 +369,9 @@ struct PersistedState {
     /// BAS-04: the last 10 projects opened or created, newest first.
     #[serde(default)]
     recent_projects: RecentProjects,
+    /// MON-03: the residual fields cleared from Run & Monitoring's plot.
+    #[serde(default)]
+    hidden_residuals: Vec<String>,
 }
 
 /// The panels of the Geometry Workspace's dock (each exactly once in a usable layout).
@@ -958,6 +961,7 @@ impl StokesFoamApp {
         app.new_project_state = app.current_project_state();
         app.last_fingerprint = app.fingerprint();
         app.recent_projects = persisted.recent_projects.clone();
+        app.run_monitoring.hidden_residuals = persisted.hidden_residuals.iter().cloned().collect();
 
         if let (Some(dir), Some(name)) = (&persisted.last_project_dir, &persisted.last_project_name)
         {
@@ -1028,6 +1032,12 @@ impl StokesFoamApp {
             general: self.general.saved,
             unrecorded_history: self.unrecorded_history.clone(),
             recent_projects: self.recent_projects.clone(),
+            hidden_residuals: self
+                .run_monitoring
+                .hidden_residuals
+                .iter()
+                .cloned()
+                .collect(),
         }
     }
 

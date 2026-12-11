@@ -109,6 +109,7 @@ fn test_restores_size_position_clamped() {
         general: GeneralSettings::default(),
         unrecorded_history: Vec::new(),
         recent_projects: RecentProjects::default(),
+        hidden_residuals: Vec::new(),
     };
     let json = serde_json::to_string(&original).expect("serialize");
     let restored: PersistedState = serde_json::from_str(&json).expect("deserialize");
@@ -12994,6 +12995,7 @@ pub(crate) fn populated_persisted_state_json() -> serde_json::Value {
             recent.record(std::path::Path::new("C:/projects/wing"), "Wing Study");
             recent
         },
+        hidden_residuals: vec!["k".to_string()],
     };
     serde_json::to_value(&state).unwrap()
 }
@@ -13733,4 +13735,23 @@ fn test_issue_183_focus_lands_on_the_open_tab_after_a_confirmed_discard() {
         "Tab moved on from {landed:?} to {next:?}"
     );
     let _ = std::fs::remove_dir_all(dir);
+}
+
+// ---- BAS-04 / MON-03 --------------------------------------------------------------------------
+
+/// BAS-04 / MON-03: the recent-projects list and the residual fields cleared from the plot are
+/// in the app state file, so a relaunch has both as they were.
+#[test]
+fn test_bas_04_mon_03_recent_projects_and_hidden_residuals_survive_a_relaunch() {
+    let mut app = test_app();
+    app.recent_projects
+        .record(Path::new("C:/projects"), "Wing Study");
+    app.run_monitoring.hidden_residuals.insert("k".to_string());
+    let persisted = app.persisted_state();
+    drop(app);
+    let json = serde_json::to_string(&persisted).unwrap();
+    let relaunched = relaunch(serde_json::from_str(&json).unwrap());
+    assert_eq!(relaunched.recent_projects.entries().len(), 1);
+    assert_eq!(relaunched.recent_projects.entries()[0].name, "Wing Study");
+    assert!(relaunched.run_monitoring.hidden_residuals.contains("k"));
 }

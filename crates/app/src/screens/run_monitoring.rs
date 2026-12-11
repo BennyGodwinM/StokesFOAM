@@ -148,6 +148,9 @@ pub struct RunMonitoring {
     pub live_error: Option<String>,
     /// RUN-08: applied changes still to be written to the change history (`take_pending_history`).
     pending_history: Vec<change_history::ChangeEntry>,
+    /// MON-03: the residual fields the user cleared from the plot (kept in the app state file,
+    /// so the choice survives a restart). Every other field the solver solves is plotted.
+    pub hidden_residuals: std::collections::BTreeSet<String>,
 }
 
 impl Default for RunMonitoring {
@@ -184,6 +187,7 @@ impl Default for RunMonitoring {
             live_values: Default::default(),
             live_error: None,
             pending_history: Vec::new(),
+            hidden_residuals: Default::default(),
         }
     }
 }
@@ -516,6 +520,22 @@ impl RunMonitoring {
         let final_iteration = self.samples().last().map(|s| s.iteration);
         self.history.set_final_iteration(&id, final_iteration);
         self.save_history();
+    }
+
+    /// MON-03: every field the solver has reported a residual for, sorted.
+    pub fn residual_fields(&self) -> std::collections::BTreeSet<String> {
+        self.samples()
+            .iter()
+            .flat_map(|s| s.fields.keys().cloned())
+            .collect()
+    }
+
+    /// MON-03: the residual fields drawn in the plot — all of them except those cleared.
+    pub fn plotted_residual_fields(&self) -> Vec<String> {
+        self.residual_fields()
+            .into_iter()
+            .filter(|f| !self.hidden_residuals.contains(f))
+            .collect()
     }
 
     /// RUN-08: fills the live run-parameter fields from the case's controlDict.
@@ -939,15 +959,32 @@ impl RunMonitoring {
             }
         }
 
+        // MON-03: one checkbox per field the solver solves; a cleared field's line is gone
+        // from this same frame on.
+        let fields = self.residual_fields();
+        if !fields.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Show residuals:");
+                for field in &fields {
+                    let mut shown = !self.hidden_residuals.contains(field);
+                    if ui.checkbox(&mut shown, field).changed() {
+                        if shown {
+                            self.hidden_residuals.remove(field);
+                        } else {
+                            self.hidden_residuals.insert(field.clone());
+                        }
+                    }
+                }
+            });
+        }
+        let plotted = self.plotted_residual_fields();
         let samples = self.samples();
         egui_plot::Plot::new("residual_plot")
             .height(220.0)
             .y_axis_label("Residual")
             .x_axis_label("Iteration")
             .show(ui, |plot_ui| {
-                let field_names: std::collections::BTreeSet<&String> =
-                    samples.iter().flat_map(|s| s.fields.keys()).collect();
-                for field in field_names {
+                for field in &plotted {
                     let points: egui_plot::PlotPoints = samples
                         .iter()
                         .filter_map(|s| s.fields.get(field).map(|r| [s.iteration as f64, *r]))
@@ -1773,6 +1810,62 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
         assert!(dir.join("500/U").exists());
         assert_eq!(screen.status_text(), "Status: Stopped (resumable)");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- MON-03 ---------------------------------------------------------------------------
+
+    /// MON-03: every field the solver solves can be chosen; a cleared field is not plotted,
+    /// the others still are, and ticking it again brings it back.
+    #[test]
+    fn test_mon_03_cleared_residual_is_not_plotted() {
+        let mut screen = RunMonitoring {
+            cores: CoreCountField::fixed(1),
+            ..RunMonitoring::default()
+        };
+        let dir = unique_dir("mon03");
+        std::fs::create_dir_all(dir.join("system")).unwrap();
+        std::fs::write(dir.join("system/controlDict"), "startFrom startTime;\n").unwrap();
+        screen.begin_run(
+            &dir,
+            dir.join("test.runs.json"),
+            "2026-12-11T10:00:00Z".to_string(),
+            &test_install(),
+            || {
+                let mut lines = Vec::new();
+                for t in 1..=3 {
+                    lines.push(format!("Time = {t}"));
+                    for field in ["Ux", "p", "k"] {
+                        lines.push(format!(
+                            "smoothSolver:  Solving for {field}, Initial residual = 0.5, Final residual = 0.01, No Iterations 2"
+                        ));
+                    }
+                }
+                lines.push("Time = 4".to_string());
+                let mut batches = vec![lines];
+                batches.extend(std::iter::repeat_n(Vec::new(), 1000));
+                Box::new(StubBackend::new().with_output_per_poll(batches))
+            },
+        );
+        for _ in 0..200 {
+            if screen.samples().len() > 1 {
+                break;
+            }
+            screen.poll();
+        }
+        let fields = screen.residual_fields();
+        assert!(
+            fields.len() > 1,
+            "the stub solves several fields: {fields:?}"
+        );
+        let first = fields.iter().next().unwrap().clone();
+        screen.hidden_residuals.insert(first.clone());
+        let plotted = screen.plotted_residual_fields();
+        assert!(!plotted.contains(&first));
+        assert_eq!(plotted.len(), fields.len() - 1);
+        screen.hidden_residuals.remove(&first);
+        assert_eq!(screen.plotted_residual_fields().len(), fields.len());
+        screen.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -3,6 +3,8 @@ general: object
 general.autosave_seconds: integer
 general.default_unit: string
 general.theme: string
+hidden_residuals: array
+hidden_residuals[]: string
 last_project_dir: string
 last_project_name: string
 layout: string
