@@ -5,6 +5,7 @@ pub mod general_settings;
 pub mod geometry_transform;
 pub mod geometry_workspace;
 pub mod history_trust;
+pub mod import_units;
 pub mod mesh_resolution;
 pub mod mesh_workspace;
 pub mod openfoam_settings;

@@ -256,6 +256,12 @@ fn populated_run_history() -> run_control::history::RunHistory {
             exit_file: "/mnt/c/case/.stokesfoam-solver-exit".to_string(),
             num_cores: 4,
         }),
+        summary: run_control::history::RunSummary {
+            solver: Some("simpleFoam".to_string()),
+            mesh_cells: Some(12225),
+            duration_s: Some(95),
+            final_residuals: [("Ux".to_string(), 1e-5)].into_iter().collect(),
+        },
     });
     history
 }

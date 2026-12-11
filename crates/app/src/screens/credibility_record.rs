@@ -337,6 +337,7 @@ pub(crate) mod tests {
             case_dir: None,
             final_iteration: None,
             solver_process: None,
+            summary: Default::default(),
         }
     }
 

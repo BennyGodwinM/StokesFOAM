@@ -688,6 +688,8 @@ impl ResolutionPanel {
             shells,
             // GEO-10: kept by the Mesh Workspace (`render_feature_angle`), set by its callers.
             feature_angle_deg: None,
+            // MSH-03: kept by the Mesh Workspace (`render_stage_settings`), set by its callers.
+            stages: Default::default(),
             legacy_level_min: None,
             legacy_level_max: None,
         })

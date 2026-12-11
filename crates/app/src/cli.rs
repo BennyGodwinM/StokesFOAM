@@ -896,6 +896,7 @@ pub fn record_headless_history(
         .filter(|c| c.stopped != Some(run_control::sweep::CaseStop::NotStarted));
     for case in ran {
         let started_at = rfc3339(case.started_at);
+        let started_at_text = started_at.clone();
         let started_secs = case
             .started_at
             .duration_since(std::time::UNIX_EPOCH)
@@ -918,9 +919,30 @@ pub fn record_headless_history(
             case_dir: Some(case.dir.clone()),
             final_iteration: None,
             solver_process: None,
+            summary: headless_run_summary(case, &started_at_text),
         });
     }
     history.save(&history_path)
+}
+
+/// PRJ-05: a headless case's run summary, read from its solver log (the run ended when the log
+/// was last written).
+fn headless_run_summary(
+    case: &run_control::sweep::CaseOutcome,
+    started_at: &str,
+) -> run_control::history::RunSummary {
+    let Some(log_path) = case.log_path.as_deref() else {
+        return run_control::history::RunSummary {
+            mesh_cells: run_control::history::read_mesh_cell_count(&case.dir),
+            ..Default::default()
+        };
+    };
+    let log_text = std::fs::read_to_string(log_path).unwrap_or_default();
+    let ended_at = std::fs::metadata(log_path)
+        .and_then(|m| m.modified())
+        .map(rfc3339)
+        .unwrap_or_default();
+    run_control::history::RunSummary::from_log(&log_text, &case.dir, started_at, &ended_at)
 }
 
 /// The `--app-data` folder made ready (created if it does not exist). A folder that cannot be

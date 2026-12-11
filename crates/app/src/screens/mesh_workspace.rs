@@ -324,6 +324,7 @@ impl MeshWorkspace {
             return false;
         };
         settings.feature_angle_deg = self.mesh_settings.feature_angle_deg;
+        settings.stages = self.mesh_settings.stages;
         if let Some(patch) = meshing::case_writer::patch_outside_domain(mesh, patches, domain) {
             self.error = Some(ErrorBanner::new(
                 format!(
@@ -751,6 +752,38 @@ impl MeshWorkspace {
             .is_some_and(MeshRunOutcome::passes_quality_gate)
     }
 
+    /// MSH-36: why the solver may not start on the current mesh, or `None` when it may. Only a
+    /// mesh this app made and checked can block: a case meshed elsewhere has no check table here.
+    /// The reason names the failing checks and where to go next.
+    pub fn solver_start_block(&self) -> Option<String> {
+        self.last_outcome.as_ref()?;
+        if self.case_setup_unlocked() {
+            return None;
+        }
+        let failing: Vec<&str> = self
+            .checks()
+            .iter()
+            .filter(|c| !c.passed)
+            .map(|c| c.name.as_str())
+            .collect();
+        let named = if failing.is_empty() {
+            "the mesh has no passing quality check".to_string()
+        } else {
+            format!("the mesh failed {}", failing.join(", "))
+        };
+        Some(if self.non_overridable_failure() {
+            format!(
+                "Could not start the solver: {named}, which cannot be overridden. Open Mesh, \
+                 fix the mesh settings and mesh again."
+            )
+        } else {
+            format!(
+                "Could not start the solver: {named}. Open Mesh to fix the mesh, or click \
+                 \"Override…\" there and give a reason to run on this mesh anyway."
+            )
+        })
+    }
+
     pub fn checks(&self) -> &[QualityCheck] {
         self.last_outcome
             .as_ref()
@@ -1071,6 +1104,7 @@ impl MeshWorkspace {
             .parse(self.mesh_settings.layers, false)
             .map(|mut settings| {
                 settings.feature_angle_deg = self.mesh_settings.feature_angle_deg;
+                settings.stages = self.mesh_settings.stages;
                 settings
             })
             .unwrap_or_else(|_| self.mesh_settings.clone())
@@ -1110,7 +1144,35 @@ impl MeshWorkspace {
         }
     }
 
+    /// MSH-03: one switch per snappyHexMesh stage. The layer fields below are shown only while
+    /// layer addition is on.
+    pub fn render_stage_settings(&mut self, ui: &mut egui::Ui) {
+        let before = self.mesh_settings.stages;
+        let stages = &mut self.mesh_settings.stages;
+        ui.label("snappyHexMesh stages");
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut stages.castellated, "Castellated mesh");
+            ui.checkbox(&mut stages.snap, "Snap to surface");
+            ui.checkbox(&mut stages.add_layers, "Add boundary layers");
+        });
+        // Snapping and layers act on the castellated mesh: turning castellation off turns them
+        // off, and turning either on turns castellation back on.
+        if before.castellated && !stages.castellated {
+            stages.snap = false;
+            stages.add_layers = false;
+        } else if !stages.castellated && (stages.snap || stages.add_layers) {
+            stages.castellated = true;
+        }
+        if !stages.castellated {
+            ui.weak("Only the blockMesh background mesh is made.");
+        }
+    }
+
     pub fn render_layer_settings(&mut self, ui: &mut egui::Ui) {
+        self.render_stage_settings(ui);
+        if !self.mesh_settings.stages.add_layers {
+            return;
+        }
         let layers = &mut self.mesh_settings.layers;
         let defaults = meshing::case_writer::LayerSettings::default();
         ui.label("Boundary layers (every wall patch)");
@@ -3313,6 +3375,26 @@ pub(crate) mod tests {
             overridable_blocked: false,
             problem: None,
         }
+    }
+
+    /// MSH-36: a failed mandatory check blocks the solver start and names the check; an
+    /// override lifts the block; a case with no in-app mesh check is never blocked.
+    #[test]
+    fn test_msh_36_solver_start_block_names_the_failed_check() {
+        assert_eq!(MeshWorkspace::default().solver_start_block(), None);
+        let mut workspace = workspace_with_checks(vec![
+            check("Skewness", false),
+            check("Non-orthogonality", true),
+        ]);
+        let reason = workspace.solver_start_block().expect("blocked");
+        assert!(reason.contains("failed Skewness"), "{reason}");
+        assert!(!reason.contains("Non-orthogonality"), "{reason}");
+        assert!(reason.contains("Override"), "{reason}");
+        workspace.override_recorded = true;
+        assert_eq!(workspace.solver_start_block(), None);
+        workspace.override_recorded = false;
+        workspace.last_outcome.as_mut().unwrap().checks[0].passed = true;
+        assert_eq!(workspace.solver_start_block(), None);
     }
 
     /// TOR-02-hE7TqDN: the Case Setup tab stays locked with one failed check and no override,

@@ -15,3 +15,9 @@ records[].source: object
 records[].source.Headless: string
 records[].started_at: string
 records[].status: string
+records[].summary: object
+records[].summary.duration_s: integer
+records[].summary.final_residuals: object
+records[].summary.final_residuals.Ux: float
+records[].summary.mesh_cells: integer
+records[].summary.solver: string

@@ -47,6 +47,60 @@ pub fn decimate(points: &[[f64; 2]], max: usize) -> Vec<[f64; 2]> {
     out
 }
 
+/// MON-02: the residual plot's vertical axis is logarithmic. egui_plot has no log axis, so the
+/// plot draws `log10(residual)` and labels the axis and the cursor with the real values.
+/// A residual that is zero, negative or not finite has no place on a log axis and is left out.
+pub fn to_log10(points: &[[f64; 2]]) -> Vec<[f64; 2]> {
+    points
+        .iter()
+        .filter(|p| p[1].is_finite() && p[1] > 0.0)
+        .map(|p| [p[0], p[1].log10()])
+        .collect()
+}
+
+/// The residual a log-axis position stands for.
+pub fn from_log10(log_value: f64) -> f64 {
+    10f64.powf(log_value)
+}
+
+/// The label of a log-axis grid line: a power of ten (`1e-3`) on whole decades, nothing between.
+pub fn log_tick_label(log_value: f64) -> String {
+    let rounded = log_value.round();
+    if (log_value - rounded).abs() > 1e-9 {
+        return String::new();
+    }
+    format!("1e{}", rounded as i64)
+}
+
+/// Grid lines of a log axis: one per whole decade in `[min, max]`, thinned to at most about 12.
+pub fn log_decade_marks(min: f64, max: f64) -> Vec<egui_plot::GridMark> {
+    if !(min.is_finite() && max.is_finite()) || max < min {
+        return Vec::new();
+    }
+    let lo = min.ceil() as i64;
+    let hi = max.floor() as i64;
+    let span = (hi - lo).max(0) as u64;
+    let step = (span / 12 + 1) as i64;
+    (lo..=hi)
+        .filter(|d| d.rem_euclid(step) == 0)
+        .map(|d| egui_plot::GridMark {
+            value: d as f64,
+            step_size: step as f64,
+        })
+        .collect()
+}
+
+/// MON-02/MON-11: the hover read-out of a residual-plot point: the field, the iteration and the
+/// residual itself (not its logarithm).
+pub fn residual_cursor_label(field: &str, iteration: f64, log_value: f64) -> String {
+    let value = from_log10(log_value);
+    if field.is_empty() {
+        format!("Iteration {iteration:.0}\nResidual {value:.4e}")
+    } else {
+        format!("{field}\nIteration {iteration:.0}\nResidual {value:.4e}")
+    }
+}
+
 /// One run's residual series, appended to as samples arrive.
 #[derive(Clone, Debug, Default)]
 pub struct ResidualSeries {
@@ -130,6 +184,50 @@ mod tests {
                 .map(|f| (format!("f{f}"), 1.0 / (iteration as f64 + f as f64 + 1.0)))
                 .collect(),
         }
+    }
+
+    #[test]
+    fn test_mon_02_log_axis_round_trips_every_value_and_skips_non_positive() {
+        let points = vec![
+            [1.0, 1.0],
+            [2.0, 1e-3],
+            [3.0, 0.0],
+            [4.0, -1.0],
+            [5.0, 2.5e-7],
+        ];
+        let log = to_log10(&points);
+        assert_eq!(
+            log.len(),
+            3,
+            "zero and negative residuals have no log position"
+        );
+        for (raw, logged) in [points[0], points[1], points[4]].iter().zip(&log) {
+            assert_eq!(raw[0], logged[0]);
+            let back = from_log10(logged[1]);
+            assert!(
+                ((back - raw[1]) / raw[1]).abs() < 1e-12,
+                "{back} vs {}",
+                raw[1]
+            );
+        }
+    }
+
+    #[test]
+    fn test_mon_02_log_axis_labels_whole_decades_only() {
+        assert_eq!(log_tick_label(-3.0), "1e-3");
+        assert_eq!(log_tick_label(0.0), "1e0");
+        assert_eq!(log_tick_label(-2.5), "");
+        let marks = log_decade_marks(-6.3, 0.2);
+        let values: Vec<f64> = marks.iter().map(|m| m.value).collect();
+        assert_eq!(values, vec![-6.0, -5.0, -4.0, -3.0, -2.0, -1.0, 0.0]);
+        assert!(log_decade_marks(-300.0, 0.0).len() <= 13);
+        assert!(log_decade_marks(f64::NAN, 0.0).is_empty());
+    }
+
+    #[test]
+    fn test_mon_11_cursor_label_shows_the_stored_residual() {
+        let label = residual_cursor_label("Ux", 42.0, (3.25e-5f64).log10());
+        assert_eq!(label, "Ux\nIteration 42\nResidual 3.2500e-5");
     }
 
     #[test]

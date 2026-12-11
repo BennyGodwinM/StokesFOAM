@@ -839,21 +839,137 @@ fn nut_field_text(state: &WizardState) -> String {
     field_file("volScalarField", "nut", "[0 2 -1 0 0 0 0]", "0", boundary)
 }
 
+/// RUN-05: how a parallel run splits the mesh. Scotch needs no input and is the default; Simple
+/// and Hierarchical cut the domain into a grid of `n = (nx ny nz)` blocks whose product is the
+/// core count (`decomposition_factors`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DecompositionMethod {
+    #[default]
+    Scotch,
+    Simple,
+    Hierarchical,
+}
+
+impl DecompositionMethod {
+    pub const ALL: [DecompositionMethod; 3] = [
+        DecompositionMethod::Scotch,
+        DecompositionMethod::Simple,
+        DecompositionMethod::Hierarchical,
+    ];
+
+    /// The OpenFOAM keyword (`method <keyword>;`).
+    pub fn keyword(self) -> &'static str {
+        match self {
+            DecompositionMethod::Scotch => "scotch",
+            DecompositionMethod::Simple => "simple",
+            DecompositionMethod::Hierarchical => "hierarchical",
+        }
+    }
+
+    /// The name shown in the run settings.
+    pub fn label(self) -> &'static str {
+        match self {
+            DecompositionMethod::Scotch => "Scotch (automatic)",
+            DecompositionMethod::Simple => "Simple (grid)",
+            DecompositionMethod::Hierarchical => "Hierarchical (grid, x then y then z)",
+        }
+    }
+
+    pub fn from_keyword(keyword: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.keyword() == keyword)
+    }
+}
+
+/// RUN-05: splits `num_cores` into three block counts `[nx, ny, nz]` (`nx >= ny >= nz`) whose
+/// product is exactly `num_cores`, as even as the prime factors allow, so each block is close to
+/// a cube. 4 → `[2, 2, 1]`, 8 → `[2, 2, 2]`, 7 → `[7, 1, 1]`.
+pub fn decomposition_factors(num_cores: u32) -> [u32; 3] {
+    let mut n = num_cores.max(1);
+    let mut primes = Vec::new();
+    let mut p = 2;
+    while p * p <= n {
+        while n.is_multiple_of(p) {
+            primes.push(p);
+            n /= p;
+        }
+        p += 1;
+    }
+    if n > 1 {
+        primes.push(n);
+    }
+    let mut out = [1u32; 3];
+    for prime in primes.into_iter().rev() {
+        let smallest = (0..3).min_by_key(|&i| out[i]).unwrap_or(0);
+        out[smallest] *= prime;
+    }
+    out.sort_unstable_by(|a, b| b.cmp(a));
+    out
+}
+
 /// TOR-02-beIdTso / TOR-04-RGQuJRC: the core count every parallel run decomposes against —
 /// shared by parallel meshing (`meshing::runner`) and a parallel solve (`run_control::session`),
 /// so the two always decompose the same case the same way.
 pub fn decompose_par_dict_text(num_cores: u32) -> String {
+    decompose_par_dict_text_with(num_cores, DecompositionMethod::Scotch)
+}
+
+/// RUN-05: `decompose_par_dict_text` for any method; Simple and Hierarchical get their
+/// `<method>Coeffs { n (nx ny nz); }` block.
+pub fn decompose_par_dict_text_with(num_cores: u32, method: DecompositionMethod) -> String {
+    let coeffs = match method {
+        DecompositionMethod::Scotch => String::new(),
+        DecompositionMethod::Simple | DecompositionMethod::Hierarchical => {
+            let [x, y, z] = decomposition_factors(num_cores);
+            let order = if method == DecompositionMethod::Hierarchical {
+                "    order   xyz;\n"
+            } else {
+                ""
+            };
+            format!(
+                "\n{keyword}Coeffs\n{{\n    n       ({x} {y} {z});\n{order}}}\n",
+                keyword = method.keyword()
+            )
+        }
+    };
     format!(
-        "{header}numberOfSubdomains {num_cores};\n\nmethod          scotch;\n",
+        "{header}numberOfSubdomains {num_cores};\n\nmethod          {keyword};\n{coeffs}",
         header = foam_file_header("dictionary", "decomposeParDict"),
+        keyword = method.keyword(),
     )
 }
 
+/// RUN-05: the method named in the case's `system/decomposeParDict`, if it has one the
+/// application knows. The case file is where the user's choice is kept, so a hand edit (or the
+/// PHY-22 raw editor) is respected too.
+pub fn read_decomposition_method(case_dir: &Path) -> Option<DecompositionMethod> {
+    let text = std::fs::read_to_string(case_dir.join("system/decomposeParDict")).ok()?;
+    text.lines().find_map(|line| {
+        let line = line.trim();
+        let rest = line.strip_prefix("method")?;
+        if !rest.starts_with(char::is_whitespace) {
+            return None;
+        }
+        DecompositionMethod::from_keyword(rest.trim().trim_end_matches(';').trim())
+    })
+}
+
+/// Writes `system/decomposeParDict` for `num_cores`, keeping the method the case already names
+/// (RUN-05), else Scotch.
 pub fn write_decompose_par_dict(case_dir: &Path, num_cores: u32) -> std::io::Result<()> {
+    let method = read_decomposition_method(case_dir).unwrap_or_default();
+    write_decompose_par_dict_with(case_dir, num_cores, method)
+}
+
+/// RUN-05: writes `system/decomposeParDict` with the chosen method.
+pub fn write_decompose_par_dict_with(
+    case_dir: &Path,
+    num_cores: u32,
+    method: DecompositionMethod,
+) -> std::io::Result<()> {
     std::fs::create_dir_all(case_dir.join("system"))?;
     std::fs::write(
         case_dir.join("system/decomposeParDict"),
-        decompose_par_dict_text(num_cores),
+        decompose_par_dict_text_with(num_cores, method),
     )
 }
 
@@ -2197,6 +2313,55 @@ mod tests {
             ),
             ("1000", "1e-4", "0.3")
         );
+    }
+
+    #[test]
+    fn test_run_05_factors_multiply_to_the_core_count_and_stay_even() {
+        assert_eq!(decomposition_factors(1), [1, 1, 1]);
+        assert_eq!(decomposition_factors(4), [2, 2, 1]);
+        assert_eq!(decomposition_factors(7), [7, 1, 1]);
+        assert_eq!(decomposition_factors(8), [2, 2, 2]);
+        assert_eq!(decomposition_factors(12), [3, 2, 2]);
+        for n in 1..=256u32 {
+            let [x, y, z] = decomposition_factors(n);
+            assert_eq!(x * y * z, n, "{n}");
+            assert!(x >= y && y >= z, "{n}: {x} {y} {z}");
+        }
+    }
+
+    #[test]
+    fn test_run_05_each_method_writes_its_keyword_and_coeffs() {
+        let scotch = decompose_par_dict_text_with(4, DecompositionMethod::Scotch);
+        assert!(scotch.contains("method          scotch;"));
+        assert!(!scotch.contains("Coeffs"));
+        let simple = decompose_par_dict_text_with(4, DecompositionMethod::Simple);
+        assert!(simple.contains("method          simple;"));
+        assert!(simple.contains("simpleCoeffs\n{\n    n       (2 2 1);\n}"));
+        let hier = decompose_par_dict_text_with(6, DecompositionMethod::Hierarchical);
+        assert!(hier.contains("method          hierarchical;"));
+        assert!(hier.contains("n       (3 2 1);"));
+        assert!(hier.contains("order   xyz;"));
+        for method in DecompositionMethod::ALL {
+            let text = decompose_par_dict_text_with(8, method);
+            crate::dict_syntax::check(&text).expect("valid OpenFOAM syntax");
+        }
+    }
+
+    #[test]
+    fn test_run_05_the_case_keeps_its_method_when_the_core_count_changes() {
+        let dir = unique_dir("decompose-method");
+        assert_eq!(read_decomposition_method(&dir), None);
+        write_decompose_par_dict_with(&dir, 2, DecompositionMethod::Hierarchical).unwrap();
+        assert_eq!(
+            read_decomposition_method(&dir),
+            Some(DecompositionMethod::Hierarchical)
+        );
+        write_decompose_par_dict(&dir, 4).unwrap();
+        let text = std::fs::read_to_string(dir.join("system/decomposeParDict")).unwrap();
+        assert!(text.contains("numberOfSubdomains 4;"));
+        assert!(text.contains("hierarchicalCoeffs"));
+        assert!(text.contains("(2 2 1)"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

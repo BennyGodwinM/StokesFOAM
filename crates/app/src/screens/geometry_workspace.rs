@@ -34,9 +34,22 @@ const PREVIEW_EDGE_LIMIT: usize = 20_000;
 const PREVIEW_POINT_BUDGET: usize = 20_000;
 
 /// What a background import thread hands back to the UI thread.
+/// GEO-04: the first bytes of a file, where an exporter writes a unit.
+fn read_head(path: &std::path::Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let mut head = Vec::new();
+    file.take(crate::screens::import_units::HEADER_BYTES as u64)
+        .read_to_end(&mut head)
+        .ok()?;
+    Some(head)
+}
+
 pub struct ImportOutcome {
     pub file_name: Option<String>,
     pub result: Result<(TriangleMesh, usize), StlError>,
+    /// GEO-04: the unit the file's header declares, if any.
+    pub declared_unit: Option<Units>,
 }
 
 /// Formats a count with thousands separators: 1000000 -> "1,000,000".
@@ -224,6 +237,13 @@ pub struct GeometryWorkspace {
 
     /// Units selected in the "New Project" dialog alongside the name.
     pub new_project_units: Units,
+    /// GEO-04: the unit the next imported file is read in (`None`: the file's own, else the
+    /// project's).
+    pub import_unit: Option<Units>,
+    /// GEO-04: how the last import's unit was converted, if it was.
+    pub import_note: Option<String>,
+    /// GEO-04: the last import's wrong-unit warning (an implausible part size).
+    pub size_warning: Option<String>,
     /// The folder the "New Project" dialog creates project files in (the user's Documents
     /// folder; a test points it at a scratch folder).
     pub project_dir: std::path::PathBuf,
@@ -338,6 +358,9 @@ impl Default for GeometryWorkspace {
             error: None,
             import_started_at: None,
             new_project_units: Units::Millimeters,
+            import_unit: None,
+            import_note: None,
+            size_warning: None,
             project_dir: Self::default_project_dir(),
             project_just_created: false,
             project: None,
@@ -510,8 +533,15 @@ impl GeometryWorkspace {
                 (mesh, loops)
             });
             let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+            let declared_unit = read_head(&path)
+                .as_deref()
+                .and_then(crate::screens::import_units::declared_unit);
             // The receiver is gone if the user cancelled; nothing to report then.
-            let _ = tx.send(ImportOutcome { file_name, result });
+            let _ = tx.send(ImportOutcome {
+                file_name,
+                result,
+                declared_unit,
+            });
         });
         self.pending_import = Some(rx);
         self.import_started_at = Some(std::time::Instant::now());
@@ -573,13 +603,14 @@ impl GeometryWorkspace {
         self.pending_import = None;
         self.import_started_at = None;
         match outcome.result {
-            Ok((mesh, loops)) => {
+            Ok((mut mesh, loops)) => {
                 tracing::info!(
                     "geometry: imported {} ({} triangles, {})",
                     outcome.file_name.as_deref().unwrap_or("geometry"),
                     format_count(mesh.triangles.len()),
                     open_edge_loops_text(loops)
                 );
+                self.apply_import_unit(&mut mesh, outcome.declared_unit);
                 self.watertight_loop_count = loops;
                 self.imported_mesh = Some(mesh);
                 self.mesh_revision += 1;
@@ -603,6 +634,68 @@ impl GeometryWorkspace {
                 self.state = ScreenState::Error;
             }
         }
+    }
+
+    /// GEO-04: brings a just-imported mesh into the project unit and checks its size. The
+    /// file's unit is the one picked under "File unit", else the one the file declares, else the
+    /// project's.
+    fn apply_import_unit(&mut self, mesh: &mut TriangleMesh, declared: Option<Units>) {
+        use crate::screens::import_units;
+        let project = self.length_units();
+        let (file_unit, how) = match (self.import_unit, declared) {
+            (Some(u), _) => (Some(u), "as chosen"),
+            (None, Some(u)) => (Some(u), "as the file declares"),
+            (None, None) => (project, ""),
+        };
+        self.import_note = None;
+        if let (Some(file), Some(proj)) = (file_unit, project) {
+            if file != proj {
+                import_units::convert(mesh, file, proj);
+                let note = format!(
+                    "Read in {file} ({how}) and converted to the project's {proj} (× {}).",
+                    import_units::scale_factor(file, proj)
+                );
+                tracing::info!("geometry: {note}");
+                self.import_note = Some(note);
+            }
+        }
+        self.size_warning = project.or(file_unit).and_then(|unit| {
+            import_units::size_warning(import_units::largest_side_m(mesh, unit), unit)
+        });
+        if let Some(w) = &self.size_warning {
+            tracing::warn!("geometry: {w}");
+        }
+    }
+
+    /// GEO-04: the "File unit" choice for the next import.
+    pub fn render_import_unit(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let label = ui.label("File unit");
+            let text = match self.import_unit {
+                Some(u) => u.to_string(),
+                None => "Automatic (file, else project)".to_string(),
+            };
+            egui::ComboBox::from_id_source("import_file_unit")
+                .selected_text(text)
+                .show_ui(ui, |ui| {
+                    crate::widgets::selectable::selectable_value(
+                        ui,
+                        &mut self.import_unit,
+                        None,
+                        "Automatic (file, else project)",
+                    );
+                    for unit in Units::ALL {
+                        crate::widgets::selectable::selectable_value(
+                            ui,
+                            &mut self.import_unit,
+                            Some(unit),
+                            unit.to_string(),
+                        );
+                    }
+                })
+                .response
+                .labelled_by(label.id);
+        });
     }
 
     /// TOR-01-Qok6h54: repairs the imported mesh's open-edge loops in place and records the
@@ -1539,6 +1632,15 @@ impl GeometryWorkspace {
         if let Some(summary) = lines.next() {
             ui.label(summary);
         }
+        // GEO-04: the unit conversion made on import, and the wrong-unit warning.
+        if let Some(note) = &self.import_note {
+            ui.label(note);
+        }
+        if let Some(warning) = self.size_warning.clone() {
+            ui.colored_label(ui.visuals().warn_fg_color, warning);
+            // The unit for importing the file again.
+            self.render_import_unit(ui);
+        }
         if let Some(report) = &self.repair_report {
             ui.label(format!(
                 "Repaired: {} closed · volume change {:.2}%",
@@ -2172,6 +2274,49 @@ endsolid cube
                 units,
             }),
             ..Default::default()
+        }
+    }
+
+    /// GEO-04: a 1000 mm part imported as mm into a metre project reads 1.0 m; a file that
+    /// declares its unit is converted from it; an implausible size warns.
+    #[test]
+    fn test_geo_04_imported_unit_is_converted_and_checked() {
+        let stl = "solid part\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1000 0 0\nvertex 0 1000 0\nendloop\nendfacet\nendsolid part\n";
+        let path = write_temp_stl(stl, "stl");
+        let mut screen = with_project(Units::Meters);
+        screen.import_unit = Some(Units::Millimeters);
+        screen.import_from_path(&path);
+        let mesh = screen.imported_mesh.as_ref().expect("imported");
+        assert_eq!(mesh.bounding_box().max[0], 1.0);
+        assert!(screen
+            .import_note
+            .as_deref()
+            .unwrap()
+            .contains("Read in mm"));
+        assert_eq!(screen.size_warning, None);
+
+        // Read as metres, a 1500-unit part is 1.5 km across: it warns and names mm.
+        let big = stl.replace("1000", "1500");
+        let path2 = write_temp_stl(&big, "stl");
+        let mut screen = with_project(Units::Meters);
+        screen.import_from_path(&path2);
+        let warning = screen.size_warning.clone().expect("1.5 km warns");
+        assert!(warning.contains("File unit \"mm\""), "{warning}");
+
+        // A header that declares inches is converted without a choice being made.
+        let declared = stl.replace("solid part\n", "solid part UNITS=in\n");
+        let path3 = write_temp_stl(&declared, "stl");
+        let mut screen = with_project(Units::Millimeters);
+        screen.import_from_path(&path3);
+        let x = screen.imported_mesh.as_ref().unwrap().bounding_box().max[0];
+        assert!((x - 25_400.0).abs() < 0.01, "{x}");
+        assert!(screen
+            .import_note
+            .as_deref()
+            .unwrap()
+            .contains("as the file declares"));
+        for p in [path, path2, path3] {
+            let _ = std::fs::remove_file(p);
         }
     }
 

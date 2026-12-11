@@ -148,6 +148,10 @@ pub struct MeshSettings {
     /// labelled on the Mesh Workspace), which is also what an older project loads as.
     #[serde(default)]
     pub feature_angle_deg: Option<f64>,
+    /// MSH-03: which of snappyHexMesh's three stages run. All on by default, which is also what
+    /// a project saved before the switches existed loads as.
+    #[serde(default)]
+    pub stages: SnappyStages,
     /// Project files written before issue #55 held one level pair for every surface. Read so
     /// the Mesh Workspace can carry those user-set levels over to each patch
     /// (`MeshSettings::legacy_levels`); never written again.
@@ -155,6 +159,55 @@ pub struct MeshSettings {
     pub legacy_level_min: Option<u32>,
     #[serde(default, rename = "surface_level_max", skip_serializing)]
     pub legacy_level_max: Option<u32>,
+}
+
+/// MSH-03: the three snappyHexMesh stages, each switched on or off by the user
+/// (`castellatedMesh`, `snap`, `addLayers` in `snappyHexMeshDict`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SnappyStages {
+    #[serde(default = "stage_on")]
+    pub castellated: bool,
+    #[serde(default = "stage_on")]
+    pub snap: bool,
+    #[serde(default = "stage_on")]
+    pub add_layers: bool,
+}
+
+fn stage_on() -> bool {
+    true
+}
+
+impl Default for SnappyStages {
+    fn default() -> Self {
+        Self {
+            castellated: true,
+            snap: true,
+            add_layers: true,
+        }
+    }
+}
+
+impl SnappyStages {
+    /// Snapping and layer addition work on the castellated mesh, so either needs castellation.
+    /// All three off is allowed: the mesh is then the blockMesh background mesh.
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.castellated && (self.snap || self.add_layers) {
+            return Err(
+                "snapping and layer addition need the castellated stage: turn on \
+                 \"Castellated mesh\", or turn off snapping and layer addition"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    fn flag(on: bool) -> &'static str {
+        if on {
+            "true"
+        } else {
+            "false"
+        }
+    }
 }
 
 /// TOR-02-u3UOhXx: the `addLayersControls` values written for every wall patch. Thicknesses
@@ -326,6 +379,7 @@ impl MeshSettings {
                     .map_err(|p| p.message)?;
             }
         }
+        self.stages.validate()?;
         self.layers.validate()
     }
 
@@ -961,7 +1015,7 @@ fn snappy_hex_mesh_dict_text(
     let [px, py, pz] = material_point.map(|p| m(p as f64));
 
     format!(
-        "{header}castellatedMesh true;\nsnap            true;\naddLayers       true;\n\n\
+        "{header}castellatedMesh {castellated};\nsnap            {snap};\naddLayers       {add_layers};\n\n\
          geometry\n{{\n    geometry.stl\n    {{\n        type triSurfaceMesh;\n        name geometryShape;\n        regions\n        {{\n{region_names}        }}\n    }}\n{shapes}}};\n\n\
          castellatedMeshControls\n{{\n    maxLocalCells 10000000;\n    maxGlobalCells {max_global_cells};\n    minRefinementCells 10;\n    maxLoadUnbalance 0.10;\n    nCellsBetweenLevels {between};\n    features\n    (\n        {{\n            file \"{FEATURE_EDGE_FILE}\";\n            level {feature_level};\n        }}\n    );\n    refinementSurfaces\n    {{\n        geometryShape\n        {{\n            level ({level_min} {level_max});\n            patchInfo {{ type wall; }}\n            regions\n            {{\n{region_level_text}            }}\n        }}\n    }}\n    resolveFeatureAngle {resolve_feature_angle};\n    refinementRegions\n    {{\n{regions}    }}\n    locationInMesh ({px} {py} {pz});\n    allowFreeStandingZoneFaces true;\n}};\n\n\
          snapControls\n{{\n    nSmoothPatch 3;\n    tolerance 2.0;\n    nSolveIter 30;\n    nRelaxIter 5;\n    nFeatureSnapIter 10;\n    implicitFeatureSnap true;\n    explicitFeatureSnap false;\n    multiRegionFeatureSnap false;\n}};\n\n\
@@ -969,6 +1023,9 @@ fn snappy_hex_mesh_dict_text(
          meshQualityControls\n{{\n    maxNonOrtho 70;\n    maxBoundarySkewness 20;\n    maxInternalSkewness 4;\n    maxConcave 80;\n    minVol 1e-13;\n    minTetQuality 1e-15;\n    minArea -1;\n    minTwist 0.02;\n    minDeterminant 0.001;\n    minFaceWeight 0.05;\n    minVolRatio 0.01;\n    minTriangleTwist -1;\n    nSmoothScale 4;\n    errorReduction 0.75;\n}};\n\n\
          mergeTolerance 1e-6;\n",
         header = foam_file_header("snappyHexMeshDict"),
+        castellated = SnappyStages::flag(settings.stages.castellated),
+        snap = SnappyStages::flag(settings.stages.snap),
+        add_layers = SnappyStages::flag(settings.stages.add_layers),
         between = N_CELLS_BETWEEN_LEVELS,
         // GEO-10: feature edges are refined to the finest surface level.
         feature_level = region_levels.iter().map(|l| l.max).max().unwrap_or(0),
@@ -1639,6 +1696,67 @@ mod tests {
         let err = write(&bad).unwrap_err();
         assert!(err.to_string().contains("feature edge angle"), "{err}");
         assert!(!dir.join("system/snappyHexMeshDict").exists());
+    }
+
+    /// MSH-03: each snappyHexMesh stage the user turns off is written `false`; snapping or
+    /// layers without castellation is refused with the fix named; older projects load all on.
+    #[test]
+    fn test_msh_03_each_stage_can_be_switched_off() {
+        let dir = std::env::temp_dir().join(format!(
+            "stokesfoam-case-writer-stages-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (mesh, patches) = wing_fuselage();
+        let write = |settings: &MeshSettings| {
+            write_case(
+                &dir,
+                &mesh,
+                LengthUnit::Metre,
+                &DomainBox {
+                    upstream_chords: 5.0,
+                    downstream_chords: 10.0,
+                },
+                &[],
+                &patches,
+                [-2.5, 0.25, 0.75],
+                settings,
+            )
+        };
+        for (castellated, snap, add_layers) in [
+            (true, true, false),
+            (true, false, true),
+            (true, false, false),
+            (false, false, false),
+        ] {
+            let settings = MeshSettings {
+                stages: SnappyStages {
+                    castellated,
+                    snap,
+                    add_layers,
+                },
+                ..settings_for(&mesh, &patches)
+            };
+            write(&settings).unwrap();
+            let text = std::fs::read_to_string(dir.join("system/snappyHexMeshDict")).unwrap();
+            assert_eq!(
+                entry(&text, "castellatedMesh"),
+                vec![castellated.to_string()]
+            );
+            assert_eq!(entry(&text, "snap"), vec![snap.to_string()]);
+            assert_eq!(entry(&text, "addLayers"), vec![add_layers.to_string()]);
+        }
+        let bad = MeshSettings {
+            stages: SnappyStages {
+                castellated: false,
+                snap: true,
+                add_layers: false,
+            },
+            ..settings_for(&mesh, &patches)
+        };
+        let err = write(&bad).unwrap_err().to_string();
+        assert!(err.contains("Castellated mesh"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// HIGH (code review) / TOR-02-LHT4CV6 / TOR-02-u3UOhXx: the written `snappyHexMeshDict`

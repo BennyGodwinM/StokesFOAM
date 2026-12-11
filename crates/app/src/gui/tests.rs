@@ -1216,6 +1216,7 @@ fn run_screen_with_one_run(
         case_dir: None,
         final_iteration: None,
         solver_process: None,
+        summary: Default::default(),
     });
     history
         .save(&dir.join(run_history_file_name(name)))
@@ -3122,6 +3123,7 @@ fn test_run_history_refuses_a_log_outside_the_records_case_folder() {
         case_dir: Some(case_dir),
         final_iteration: None,
         solver_process: None,
+        summary: Default::default(),
     });
     history
         .save(&dir.join(run_history_file_name(name)))
@@ -3258,6 +3260,7 @@ fn record_run(
             case_dir: Some(case_dir.to_path_buf()),
             final_iteration,
             solver_process: None,
+            summary: Default::default(),
         });
 }
 
@@ -7709,6 +7712,14 @@ fn mesh_then_solve(
         )
     });
     app.mesh.override_recorded = true; // the Case Setup tab is unlocked whatever the checks say
+                                       // MSH-36: the solver start holds the same gate, and the golden snappy log's patch names
+                                       // fail "Named patches", which no override lifts. These tests are about Undo, not the gate,
+                                       // so the first mesh is taken as passing it.
+    if let Some(outcome) = app.mesh.last_outcome.as_mut() {
+        for check in &mut outcome.checks {
+            check.passed = true;
+        }
+    }
     app.with_undo_snapshot(|app| {
         app.case_setup.start(
             SolverFamily::SteadyIncompressibleRans,
@@ -9229,6 +9240,7 @@ fn test_issue_138_new_project_while_another_is_open_switches_projects() {
             case_dir: None,
             final_iteration: None,
             solver_process: None,
+            summary: Default::default(),
         });
     app.case_setup.commit_edits();
     app.writer.flush();
@@ -14113,4 +14125,51 @@ fn test_rel_11_a_failed_reconnect_says_so_and_keeps_the_run() {
         app.run_monitoring.history.records[0].status,
         run_control::history::RunStatusRecord::Running
     );
+}
+
+/// MSH-36: Given a re-mesh that failed a mandatory quality check, When Run is pressed, Then no
+/// solver starts and the banner names the failed check; once an override is recorded, the same
+/// Run is no longer blocked by the gate.
+#[test]
+fn test_msh_36_failed_mesh_check_blocks_the_solver_start_until_overridden() {
+    let (_dir, _name, _case_dir, mut app, _ctx) = s04_app("msh36-gate");
+    app.mesh.last_outcome = Some(meshing::runner::MeshRunOutcome {
+        checks: vec![meshing::quality_parser::QualityCheck {
+            name: "Max skewness".to_string(),
+            value: 9.0,
+            value_text: "9".to_string(),
+            limit: "max 4".to_string(),
+            passed: false,
+            failed_cells: vec![],
+            failed_cells_problem: None,
+            advisory: None,
+            overridable_blocked: false,
+            problem: None,
+        }],
+        ..Default::default()
+    });
+    let backend = StubBackend::new().with_output(iteration_lines(1, 0.5, 0.5));
+    let starts = backend.detached_starts();
+    queue_stub_backends(&mut app, vec![backend]);
+    app.start_solver_run();
+    let banner = app
+        .run_monitoring
+        .error
+        .as_ref()
+        .expect("the start is refused")
+        .display_text();
+    assert!(banner.contains("failed Max skewness"), "{banner}");
+    assert!(starts.lock().unwrap().is_empty(), "no solver started");
+    assert!(!app.run_monitoring.is_running());
+
+    app.mesh.override_recorded = true;
+    app.mesh.override_justification = "coarse first look".to_string();
+    app.start_solver_run();
+    let after = app
+        .run_monitoring
+        .error
+        .as_ref()
+        .map(|b| b.display_text())
+        .unwrap_or_default();
+    assert!(!after.contains("failed Max skewness"), "{after}");
 }
