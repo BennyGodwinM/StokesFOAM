@@ -48,6 +48,17 @@
     td { border: 0; padding: 2px 0; }
     td::before { content: attr(data-th) ": "; color: var(--mid); font-size: 11px; text-transform: uppercase; letter-spacing: .05em; }
   }
+  .tag { display: inline-block; font-weight: bold; border: 1px solid var(--ink); padding: 0 4px; font-size: 12px; }
+  tr.rolled-back td { color: var(--mid); }
+  tr.rolled-back .tag { color: var(--ink); }
+  .reason { display: block; font-size: 12px; color: var(--mid); margin-top: 2px; }
+  .notice { border: 2px solid var(--ink); padding: 8px 12px; margin: 8px 0; }
+  .job-notice { display: none; }
+  .job-running .job-notice { display: block; }
+  .job-running .actions button { opacity: .5; cursor: not-allowed; }
+  .dialog-list { margin: 4px 0 8px 16px; padding: 0; }
+  .dialog-list li { margin: 2px 0; }
+  .toggle { margin-left: auto; font-size: 12px; }
   :focus-visible { outline: 3px solid var(--ink); outline-offset: 2px; }
   .wf-footer { padding: 8px 16px; border-top: 1px solid var(--line); font-size: 12px; color: var(--mid); }
 </style>
@@ -97,16 +108,62 @@
         <p class="meta">50 changes recorded &middot; last edit 2 minutes ago</p>
       </div>
     </div>
-    <div class="region" data-component="Table"><span class="label">Change History</span>
+    <div class="region" data-component="Toast"><span class="label">Running job — shown only while the mesher or solver runs (TOR-06-xudsVCW)</span>
+      <label class="toggle"><input type="checkbox" id="job-toggle"> Show "a solver run is in progress"</label>
+      <div class="notice job-notice" role="alert">
+        <strong>Suppressing and rolling back are unavailable while a job runs</strong>
+        <div>The solver run is running. Stop it on Run &amp; Monitoring (S-04) — or wait for it to finish — then try again.</div>
+      </div>
+    </div>
+    <div class="region" data-component="Card"><span class="label">Result of the last request — after every suppression, restoration, roll-back or undo</span>
+      <p><strong>Rolled back to change #4.</strong></p>
+      <p>Fields changed as a result:</p>
       <table>
-        <thead><tr><th>#</th><th>Field</th><th>Old → New</th><th>Time</th><th>Actions</th></tr></thead>
+        <thead><tr><th>Field</th><th>Before → After</th></tr></thead>
+        <tbody><tr><td data-th="Field">Domain upstream (chords)</td><td data-th="Before → After">15 → 8</td></tr></tbody>
+      </table>
+      <p>Change #5 is marked Rolled back and is not applied. Change #6 is marked Rolled back and is not applied.</p>
+      <p class="muted">A refused request instead shows the problem and the next action, with a "Dismiss" button.</p>
+    </div>
+    <div class="region" data-component="Table" id="history-table"><span class="label">Change History — oldest first, virtualized (only the rows near the visible part are laid out)</span>
+      <p class="meta">50 changes recorded &middot; <span id="snapshot-status">10 snapshots · 1.25 MB</span></p>
+      <table>
+        <thead><tr><th>#</th><th>Field</th><th>Old → New</th><th>Time (UTC)</th><th>Status</th><th>Actions</th></tr></thead>
         <tbody>
-          <tr><td data-th="#">50</td><td data-th="Field">Core count</td><td data-th="Old → New">2 → 4</td><td data-th="Time">14:02</td><td class="actions" data-th="Actions"><button type="button">Suppress this change</button></td></tr>
-          <tr><td data-th="#">37</td><td data-th="Field">Inlet BC (wing)</td><td data-th="Old → New">15 m/s → 20 m/s</td><td data-th="Time">09:41</td><td class="actions" data-th="Actions"><button type="button">Suppress this change</button></td></tr>
+          <tr><td data-th="#">12</td><td data-th="Field">Rolled back to change #4<span class="reason">Roll-back entry</span></td><td data-th="Old → New">— → —</td><td data-th="Time (UTC)">2026-11-18 14:07:41</td><td data-th="Status"><span class="reason">Cannot be suppressed: it records an action on the history, not an edit to the case</span></td><td class="actions" data-th="Actions"><button type="button">Roll back to here</button> <button type="button">Undo rollback</button></td></tr>
+          <tr class="rolled-back"><td data-th="#">10</td><td data-th="Field">Core count<span class="reason">Core count</span></td><td data-th="Old → New">2 → 4</td><td data-th="Time (UTC)">2026-11-18 14:02:07</td><td data-th="Status"><span class="tag">Rolled back</span><span class="reason">Cannot be suppressed: it was rolled back (change #12) and is kept for audit only</span></td><td class="actions" data-th="Actions"><span class="reason">Cannot roll back to here: it was rolled back by change #12; undo that roll-back first</span></td></tr>
+          <tr class="rolled-back"><td data-th="#">5</td><td data-th="Field">Patch role (wing)<span class="reason">Patch</span></td><td data-th="Old → New">Unassigned → Wall</td><td data-th="Time (UTC)">2026-11-18 13:40:18</td><td data-th="Status"><span class="tag">Rolled back</span><span class="reason">Cannot be suppressed: it was rolled back (change #12) and is kept for audit only</span></td><td class="actions" data-th="Actions"><span class="reason">Cannot roll back to here: it was rolled back by change #12; undo that roll-back first</span></td></tr>
+          <tr><td data-th="#">4</td><td data-th="Field">Refinement box 1<span class="reason">Refinement box</span></td><td data-th="Old → New">— → centre (0, 0, 0)</td><td data-th="Time (UTC)">2026-11-18 13:31:02</td><td data-th="Status"><span class="reason">Cannot be suppressed: change #6 depends on it</span></td><td class="actions" data-th="Actions"><button type="button">Suppress this change</button> <button type="button">Roll back to here</button></td></tr>
+          <tr><td data-th="#">3</td><td data-th="Field">Geometry<span class="reason">Geometry</span></td><td data-th="Old → New">— → wing</td><td data-th="Time (UTC)">2026-11-18 13:12:44</td><td data-th="Status"><span class="reason">Can be suppressed</span></td><td class="actions" data-th="Actions"><button type="button">Suppress this change</button> <button type="button">Roll back to here</button></td></tr>
+          <tr><td data-th="#">2</td><td data-th="Field">Inlet BC (wing)</td><td data-th="Old → New">15 m/s → 20 m/s</td><td data-th="Time (UTC)">2026-11-18 09:41:12</td><td data-th="Status"><span class="reason">Cannot be suppressed: it was recorded before the project kept a snapshot of the case after each change, so the case cannot be rebuilt without it</span></td><td class="actions" data-th="Actions"><span class="reason">Cannot roll back to here: no snapshot of the case was kept after this change, so the case cannot be returned to it</span></td></tr>
+          <tr><td data-th="#">1</td><td data-th="Field">Gradient scheme</td><td data-th="Old → New">Gauss linear → Gauss leastSquares</td><td data-th="Time (UTC)">2026-11-18 09:10:00</td><td data-th="Status"><span class="tag">Suppressed</span><span class="reason">Cannot be suppressed: it is already suppressed; restore it instead</span></td><td class="actions" data-th="Actions"><button type="button">Restore this change</button> <button type="button">Roll back to here</button></td></tr>
         </tbody>
       </table>
+      <p class="muted">Every row says in text whether the change can be suppressed. A change other changes depend on keeps "Suppress this change": the click opens the dependency dialog. A row marked "Rolled back" offers no control that applies it by itself. While a job runs every button above is disabled and the reason is shown in the row.</p>
     </div>
-    <div class="region" data-component="AlertDialog"><span class="label">Dependency conflict — opens from "Suppress this change" on row #37</span>
+    <div class="region" data-component="AlertDialog"><span class="label">Confirm roll-back — opens from "Roll back to here" on row #4 (Cancel is the default; Escape cancels; focus returns to that button)</span>
+      <p><strong>Roll back to change #4?</strong></p>
+      <p class="muted">This returns the case to the state right after change #4 (Refinement box 1: — → centre (0, 0, 0)). Changes #5 to #12 stay listed, marked "Rolled back" and not applied. The roll-back is recorded as a new change-history entry, and "Undo rollback" returns the case to how it is now.</p>
+      <button type="button">Cancel</button>
+      <button type="button">Roll back</button>
+    </div>
+    <div class="region" data-component="AlertDialog"><span class="label">Suppress — opens from "Suppress this change" on row #3 when nothing depends on it</span>
+      <p><strong>Suppress change #3?</strong></p>
+      <p class="muted">This rebuilds the case as if change #3 (Geometry: — → wing) had never been made. The suppression is recorded as a new change-history entry; "Restore this change" on its row brings it back.</p>
+      <button type="button">Cancel</button>
+      <button type="button">Suppress</button>
+    </div>
+    <div class="region" data-component="AlertDialog"><span class="label">Dependency dialog — opens from "Suppress this change" on a geometry import or a refinement box that later changes depend on (TOR-06-kfpL0JN, TOR-06-saEGFwr)</span>
+      <p><strong>Changes #5 and #8 depend on change #3</strong></p>
+      <p class="muted">Change #3 (Geometry: — → wing) cannot be suppressed on its own: the changes below depend on it. "Suppress them all" suppresses change #3 and each of them, rebuilding the case as if none had been made; each is recorded as its own history entry and can be restored. Nothing is suppressed until you choose.</p>
+      <ul class="dialog-list">
+        <li>Change #5: Patch role (wing): Unassigned → Wall</li>
+        <li>Change #8: Patch role (tail): Unassigned → Inlet</li>
+      </ul>
+      <button type="button">Cancel</button>
+      <button type="button">Suppress them all</button>
+    </div>
+    <div class="region" data-component="AlertDialog"><span class="label">Dependency conflict (Case Setup value) — opens from "Suppress this change" on row #37</span>
       <p><strong>Change #41 depends on change #37</strong></p>
       <p class="muted">Boundary condition "farfield" references a patch value set by change #37. Resolve this before suppressing.</p>
       <button type="button">Cancel</button>
@@ -140,6 +197,13 @@
     buttons.forEach(function (b) { b.setAttribute('aria-pressed', String(b.dataset.state === name)); });
   }
   buttons.forEach(function (b) { b.addEventListener('click', function () { show(b.dataset.state); }); });
+  var jobToggle = document.getElementById('job-toggle');
+  jobToggle.addEventListener('change', function () {
+    var table = document.getElementById('history-table');
+    table.classList.toggle('job-running', jobToggle.checked);
+    document.getElementById('state-populated').classList.toggle('job-running', jobToggle.checked);
+    table.querySelectorAll('.actions button').forEach(function (btn) { btn.disabled = jobToggle.checked; });
+  });
 </script>
 </body>
 </html>

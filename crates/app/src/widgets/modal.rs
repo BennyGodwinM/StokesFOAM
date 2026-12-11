@@ -51,6 +51,13 @@ impl ModalFocus {
 
 /// A dimmed, click-absorbing backdrop under a modal dialog.
 pub fn backdrop(ctx: &egui::Context, id: &str) {
+    // Fades in over `BASE` each time the dialog opens (instant under reduced motion).
+    let t = crate::motion::appear(
+        ctx,
+        egui::Id::new(id).with("dim"),
+        crate::motion::duration::BASE,
+        crate::motion::Easing::EaseOut,
+    );
     egui::Area::new(egui::Id::new(id))
         .order(egui::Order::Foreground)
         .fixed_pos(ctx.screen_rect().min)
@@ -59,7 +66,7 @@ pub fn backdrop(ctx: &egui::Context, id: &str) {
         .show(ctx, |ui| {
             let rect = ctx.screen_rect();
             ui.painter()
-                .rect_filled(rect, 0.0, egui::Color32::from_black_alpha(96));
+                .rect_filled(rect, 0.0, egui::Color32::from_black_alpha((96.0 * t) as u8));
             ui.allocate_rect(rect, egui::Sense::click());
         });
 }
@@ -70,6 +77,7 @@ pub fn dialog_window(title: &str) -> egui::Window<'_> {
         .order(egui::Order::Tooltip)
         .collapsible(false)
         .resizable(false)
+        .fade_in(true)
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .movable(false)
 }

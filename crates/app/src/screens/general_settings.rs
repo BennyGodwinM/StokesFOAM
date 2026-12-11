@@ -18,6 +18,7 @@ pub const GENERAL_TITLE: &str = "Settings > General";
 pub const THEME_LABEL: &str = "Theme";
 pub const DEFAULT_UNIT_LABEL: &str = "Default unit for new projects";
 pub const AUTOSAVE_LABEL: &str = "Autosave interval (seconds)";
+pub const REDUCE_MOTION_LABEL: &str = "Reduce motion";
 pub const SAVE_LABEL: &str = "Save";
 pub const CLOSE_LABEL: &str = "Close";
 /// Switches to Settings > OpenFOAM (S-07).
@@ -80,6 +81,9 @@ pub struct GeneralSettings {
     pub theme: ThemeChoice,
     pub default_unit: Units,
     pub autosave_seconds: u32,
+    /// Reduce motion: every animation becomes an instant change (the app-level switch beside
+    /// the OS setting and `STOKESFOAM_REDUCE_MOTION`, `crate::motion`).
+    pub reduce_motion: bool,
 }
 
 impl Default for GeneralSettings {
@@ -88,6 +92,7 @@ impl Default for GeneralSettings {
             theme: ThemeChoice::default(),
             default_unit: Units::Millimeters,
             autosave_seconds: AUTOSAVE_DEFAULT_SECONDS,
+            reduce_motion: false,
         }
     }
 }
@@ -139,6 +144,7 @@ pub struct GeneralSettingsScreen {
     pub saved: GeneralSettings,
     pending_theme: ThemeChoice,
     pending_unit: Units,
+    pending_reduce_motion: bool,
     interval_text: String,
     pub interval_error: Option<String>,
     focus_interval: bool,
@@ -156,6 +162,7 @@ impl GeneralSettingsScreen {
             saved,
             pending_theme: saved.theme,
             pending_unit: saved.default_unit,
+            pending_reduce_motion: saved.reduce_motion,
             interval_text: saved.autosave_seconds.to_string(),
             interval_error: None,
             focus_interval: false,
@@ -177,6 +184,7 @@ impl GeneralSettingsScreen {
         self.return_focus = invoker;
         self.pending_theme = self.saved.theme;
         self.pending_unit = self.saved.default_unit;
+        self.pending_reduce_motion = self.saved.reduce_motion;
         self.interval_text = self.saved.autosave_seconds.to_string();
         self.interval_error = None;
         self.focus_interval = false;
@@ -200,6 +208,7 @@ impl GeneralSettingsScreen {
             theme: self.pending_theme,
             default_unit: self.pending_unit,
             autosave_seconds: seconds,
+            reduce_motion: self.pending_reduce_motion,
         };
         let changed = new != self.saved;
         self.saved = new;
@@ -261,6 +270,14 @@ impl GeneralSettingsScreen {
                     }
                 }
             });
+            ui.add_space(6.0);
+
+            let reduce = crate::widgets::kit::switch(
+                ui,
+                &mut self.pending_reduce_motion,
+                REDUCE_MOTION_LABEL,
+            );
+            order.push(reduce.id);
             ui.add_space(6.0);
 
             ui.horizontal(|ui| {
@@ -362,7 +379,8 @@ mod tests {
             GeneralSettings {
                 theme: ThemeChoice::Light,
                 default_unit: Units::Inches,
-                autosave_seconds: 20
+                autosave_seconds: 20,
+                reduce_motion: false,
             }
         );
         assert!(screen.interval_error.is_none());

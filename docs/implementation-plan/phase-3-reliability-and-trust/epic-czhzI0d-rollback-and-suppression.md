@@ -1,7 +1,7 @@
 # Epic czhzI0d: Roll Back & Suppress Every Kind of Change
 
 **Phase:** 3 — Reliability & Trust
-**Status:** In Progress
+**Status:** Implemented
 **Dependencies:** Epic notBBDU (Change History & Rollback — the change log, suppression engine and S-06 table this extends), Epic 5SBgt9C (Geometry Import & Preparation), Epic REIorbV (Mesh Generation & Quality Gate), Epic YptOlU9 (Run Control & Monitoring), Epic l44GpCB (Reliability — atomic writes, crash recovery), Epic KbcEj8T (Numerical Trust — credibility record)
 **Planned by:** BennyGodwinM
 **Planned:** 2026-11-23
@@ -91,3 +91,33 @@ wireframe is extended to match.
 
 ### Tests
 - Keys-only and `egui::Context` tests for every Then clause; state-comparison tests (roll back to k, undo, suppress 3 of 10 equals a case built by hand); a force-stop test of a rollback in progress (relaunch recovers the earlier state); a size test for the content-addressed store; a real-file project round trip. No mocking of the project's own formats.
+
+## Implementation Notes (2026-12-11)
+
+Implemented on `feature/epic-czhzI0d-rollback-and-suppression` (draft PR #196). Every one of the
+20 anchor TORs has at least one named test (`test_tor_06_<id>_…`).
+
+- **Snapshot store**: `crates/project-store/src/snapshots.rs`. Content-addressed objects plus
+  numbered entries and deltas; `crates/project-store/src/rollback_journal.rs` gives
+  all-or-nothing writes and `recover` on open (TOR-06-1nZkFiD). The journal's copy of the old
+  project file is removed once the action finishes, so the store does not grow by a project's
+  size per action.
+- **Rules**: `crates/change-history/src/rollback.rs` covers suppressibility, dependency closure
+  (geometry → patches, box → box level, overlapping `touches`), roll-back and undo-roll-back
+  entries, and rolled-back marks.
+- **Case snapshots**: `crates/app/src/case_snapshots.rs` covers the case inputs as JSON, the mesh
+  blob codec, per-change ops, and `without_change`.
+- **Actions**: `crates/app/src/history_actions.rs` runs requests on a worker thread. It checks the
+  in-memory case before any write and refuses while a job runs (TOR-06-xudsVCW).
+- **Screen**: `crates/app/src/screens/history_trust.rs` (S-06) has suppressibility text on every
+  row, Roll back to here, Undo rollback, the dependency dialogs, snapshot count and size, and a
+  virtualized table.
+- **Mesh currency**: `crates/app/src/mesh_currency.rs` and `widgets/out_of_date_notice.rs` show
+  the out-of-date notices on S-02, S-04 and S-05, refuse Run in the GUI and the CLI, and flag the
+  credibility record.
+
+Performance on a 1M-triangle surface, release build: recording 4 changes takes 0.97 s, and a
+non-geometry roll-back takes 348 ms with no re-read of the surface.
+
+Open before Complete: `/peak-workflow:wrapup-epic czhzI0d`, a Windows CI run, and a manual check
+on the Windows build.

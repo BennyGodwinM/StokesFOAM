@@ -134,6 +134,12 @@ impl std::fmt::Display for FileError {
     }
 }
 
+/// A count with its noun in the right number: "1 entry", "2 entries" (#176). Message text
+/// built from a count goes through this so a single item never reads "1 entries".
+pub fn count_of(n: usize, singular: &str, plural: &str) -> String {
+    format!("{n} {}", if n == 1 { singular } else { plural })
+}
+
 /// `path` relative to the case: `constant/polyMesh/sets/skewFaces`, `system/controlDict`,
 /// `<time>/<field>` for a result field, or just the file name. Never an absolute path, and never
 /// a folder above the case: a case that sits under a folder called `system` or `constant`
@@ -163,7 +169,26 @@ pub fn case_relative(path: &Path) -> String {
     }
     // The case is not on disk (or the file is outside it): read the layout from the names.
     let parts = parts_of(path);
-    let is_time = |s: &str| s.parse::<f64>().is_ok() || s == "0.orig";
+    // A time folder is a plain number (`0`, `0.5`, `1e-05`) or `0.orig`. `inf`, `NaN` and
+    // `+5` parse as numbers but are not time names.
+    let is_time_name = |s: &str| {
+        s == "0.orig"
+            || (s
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_digit() || b == b'.')
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'-' | b'+'))
+                && s.parse::<f64>().is_ok())
+    };
+    // Outside a case on disk nothing else says a numeric folder is a time directory, so also
+    // require the file to look like an OpenFOAM field: no extension (`p`, `U`, `phi`), or the
+    // `.orig` / `.gz` suffixes OpenFOAM itself uses. `C:\2024\notes.txt` is not `2024/notes.txt`
+    // (#176).
+    let is_field_file = |name: &str| match name.rsplit_once('.') {
+        None => true,
+        Some((stem, ext)) => !stem.is_empty() && matches!(ext, "orig" | "gz"),
+    };
     let is_processor = |s: &str| {
         s.strip_prefix("processor")
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
@@ -176,7 +201,10 @@ pub fn case_relative(path: &Path) -> String {
             i
         }
     };
-    if parts.len() >= 2 && is_time(&parts[parts.len() - 2]) {
+    if parts.len() >= 2
+        && is_time_name(&parts[parts.len() - 2])
+        && is_field_file(&parts[parts.len() - 1])
+    {
         let i = with_processor(parts.len() - 2);
         return parts[i..].join("/");
     }
@@ -435,7 +463,10 @@ impl Cursor<'_> {
             .ok_or_else(|| {
                 FileProblem::new(
                     FileErrorKind::Incomplete,
-                    format!("the list declares {count} entries but the file ends sooner"),
+                    format!(
+                        "the list declares {} but the file ends sooner",
+                        count_of(count, "entry", "entries")
+                    ),
                 )
             })?;
         let data = &self.bytes[self.pos..self.pos + size];
@@ -513,6 +544,60 @@ pub(crate) fn text_of(bytes: &[u8]) -> Result<&str, FileProblem> {
 /// read. Errors (rather than guessing) when the count does not match the entries; a list cut off
 /// before its `)` is `Incomplete` (still being written), anything else `Damaged`.
 pub fn parse_label_list(text: &str) -> Result<Vec<usize>, FileProblem> {
+    match parse_label_list_fast(text) {
+        Some(values) => Ok(values),
+        None => parse_label_list_reference(text),
+    }
+}
+
+/// `parse_label_list` for the layout OpenFOAM writes (header, banner comments, `N`, `(`, entries,
+/// `)`), without copying the text and with the entries parsed on the worker threads. Only the
+/// part before the `(` — header and banner, where the comments are — is comment-stripped. `None`
+/// whenever anything is unusual (no header, a comment or bad token inside the list, a count that
+/// does not match, an unclosed list), so every error message comes from the reference reader.
+fn parse_label_list_fast(text: &str) -> Option<Vec<usize>> {
+    let header = text.find("FoamFile")?;
+    let close = header + text[header..].find('}')?;
+    let open = close + text[close..].find('(')?;
+    // The reference reader strips comments from the whole text first; here only the head.
+    let head = clean_comments(&text[..=open]);
+    let after_header = &head[head.find("FoamFile")?..];
+    let body = after_header[after_header.find('}')? + 1..].trim_start();
+    let count_end = body.find(|c: char| !c.is_ascii_digit())?;
+    let count: usize = body[..count_end].parse().ok()?;
+    if body[count_end..].trim_start() != "(" {
+        return None;
+    }
+    let rest = &text[open + 1..];
+    let inner = &rest[..rest.find(')')?];
+    let values = crate::list_parse::par_map_tokens(inner, |token| token.parse::<usize>().ok())?;
+    (values.len() == count).then_some(values)
+}
+
+/// `text` without its `/* */` and `//` comments (a `/*` that never closes drops the rest).
+fn clean_comments(text: &str) -> String {
+    let mut without_block = String::new();
+    let mut rest = text;
+    while let Some(i) = rest.find("/*") {
+        without_block.push_str(&rest[..i]);
+        match rest[i..].find("*/") {
+            Some(j) => rest = &rest[i + j + 2..],
+            None => {
+                rest = "";
+                break;
+            }
+        }
+    }
+    without_block.push_str(rest);
+    without_block
+        .lines()
+        .map(|l| l.find("//").map(|i| &l[..i]).unwrap_or(l))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The reference reader for `parse_label_list`: the whole text is comment-stripped first.
+fn parse_label_list_reference(text: &str) -> Result<Vec<usize>, FileProblem> {
     let damaged = |detail: String| FileProblem::new(FileErrorKind::Damaged, detail);
     let without_block_comments = {
         let mut out = String::new();
@@ -569,7 +654,8 @@ pub fn parse_label_list(text: &str) -> Result<Vec<usize>, FileProblem> {
         .collect::<Result<_, _>>()?;
     if values.len() != count {
         return Err(damaged(format!(
-            "the list declares {count} entries but holds {}",
+            "the list declares {} but holds {}",
+            count_of(count, "entry", "entries"),
             values.len()
         )));
     }
@@ -623,13 +709,41 @@ fn read_labels_inner(path: &Path) -> Result<Vec<usize>, FileProblem> {
                 bytes: &bytes,
                 pos: header.end,
             };
-            cursor
-                .list(label_bytes)?
-                .chunks_exact(label_bytes)
-                .map(|c| decode_label(c, big_endian))
-                .collect()
+            decode_labels(cursor.list(label_bytes)?, label_bytes, big_endian)
         }
     }
+}
+
+/// A binary label list's entries, decoded on the worker threads for a large list. A bad entry
+/// is reported by file order (the first one), whichever worker finds it.
+fn decode_labels(
+    data: &[u8],
+    label_bytes: usize,
+    big_endian: bool,
+) -> Result<Vec<usize>, FileProblem> {
+    use parallel::prelude::*;
+    let entries = data.len() / label_bytes;
+    if !parallel::worth_parallel(entries) {
+        return data
+            .chunks_exact(label_bytes)
+            .map(|c| decode_label(c, big_endian))
+            .collect();
+    }
+    let per_task = parallel::balanced_chunk_len(entries, 8192) * label_bytes;
+    let parts: Vec<Result<Vec<usize>, FileProblem>> = parallel::install(|| {
+        data.par_chunks(per_task)
+            .map(|part| {
+                part.chunks_exact(label_bytes)
+                    .map(|c| decode_label(c, big_endian))
+                    .collect()
+            })
+            .collect()
+    });
+    let mut out = Vec::with_capacity(entries);
+    for part in parts {
+        out.extend(part?);
+    }
+    Ok(out)
 }
 
 fn read_points_inner(path: &Path) -> Result<Vec<[f64; 3]>, FileProblem> {
@@ -651,15 +765,20 @@ fn read_points_inner(path: &Path) -> Result<Vec<[f64; 3]>, FileProblem> {
                 pos: header.end,
             };
             let data = cursor.list(3 * scalar_bytes)?;
-            Ok(data
-                .chunks_exact(3 * scalar_bytes)
-                .map(|p| {
-                    let c = |i: usize| {
-                        decode_scalar(&p[i * scalar_bytes..(i + 1) * scalar_bytes], big_endian)
-                    };
-                    [c(0), c(1), c(2)]
-                })
-                .collect())
+            let point = |p: &[u8]| {
+                let c = |i: usize| {
+                    decode_scalar(&p[i * scalar_bytes..(i + 1) * scalar_bytes], big_endian)
+                };
+                [c(0), c(1), c(2)]
+            };
+            if parallel::worth_parallel(data.len() / (3 * scalar_bytes)) {
+                use parallel::prelude::*;
+                Ok(parallel::install(|| {
+                    data.par_chunks_exact(3 * scalar_bytes).map(point).collect()
+                }))
+            } else {
+                Ok(data.chunks_exact(3 * scalar_bytes).map(point).collect())
+            }
         }
     }
 }
@@ -692,11 +811,7 @@ fn read_faces_inner(path: &Path) -> Result<Vec<Vec<usize>>, FileProblem> {
                 bytes: &bytes,
                 pos: header.end,
             };
-            let to_labels = |data: &[u8]| -> Result<Vec<usize>, FileProblem> {
-                data.chunks_exact(label_bytes)
-                    .map(|c| decode_label(c, big_endian))
-                    .collect()
-            };
+            let to_labels = |data: &[u8]| decode_labels(data, label_bytes, big_endian);
             let offsets = to_labels(cursor.list(label_bytes)?)?;
             let labels = to_labels(cursor.list(label_bytes)?)?;
             if offsets.first() != Some(&0) || offsets.last() != Some(&labels.len()) {
@@ -705,20 +820,24 @@ fn read_faces_inner(path: &Path) -> Result<Vec<Vec<usize>>, FileProblem> {
                     "its face offsets do not match its point list",
                 ));
             }
-            offsets
-                .windows(2)
-                .map(|w| {
-                    labels
-                        .get(w[0]..w[1])
-                        .map(<[usize]>::to_vec)
-                        .ok_or_else(|| {
-                            FileProblem::new(
-                                FileErrorKind::Damaged,
-                                "its face offsets are out of order",
-                            )
-                        })
-                })
-                .collect()
+            use parallel::prelude::*;
+            let face = |w: &[usize]| {
+                labels
+                    .get(w[0]..w[1])
+                    .map(<[usize]>::to_vec)
+                    .ok_or_else(|| {
+                        FileProblem::new(
+                            FileErrorKind::Damaged,
+                            "its face offsets are out of order",
+                        )
+                    })
+            };
+            if parallel::worth_parallel(offsets.len()) {
+                // Every failure carries the same message, so which one is reported is moot.
+                parallel::install(|| offsets.par_windows(2).map(face).collect())
+            } else {
+                offsets.windows(2).map(face).collect()
+            }
         }
     }
 }
@@ -925,6 +1044,46 @@ mod tests {
         assert_eq!(case_relative(Path::new(r"C:\system\wing\0.5\p")), "0.5/p");
     }
 
+    /// #176: with no case on disk, a numeric parent folder is a time directory only when the
+    /// file looks like an OpenFOAM field. A year-named folder holding `notes.txt` is not.
+    #[test]
+    fn test_issue_176_numeric_folder_is_not_a_time_directory_for_ordinary_files() {
+        assert_eq!(
+            case_relative(Path::new("/nowhere/2024/notes.txt")),
+            "notes.txt"
+        );
+        assert_eq!(case_relative(Path::new("/nowhere/2024/run.log")), "run.log");
+        assert_eq!(
+            case_relative(Path::new("/nowhere/2024/report.pdf")),
+            "report.pdf"
+        );
+        // Names that parse as numbers but are not time names.
+        assert_eq!(case_relative(Path::new("/nowhere/inf/p")), "p");
+        assert_eq!(case_relative(Path::new("/nowhere/NaN/p")), "p");
+        assert_eq!(case_relative(Path::new("/nowhere/+5/p")), "p");
+        // Real time directories still work.
+        assert_eq!(case_relative(Path::new("/nowhere/case/1000/p")), "1000/p");
+        assert_eq!(case_relative(Path::new("/nowhere/case/0.5/U")), "0.5/U");
+        assert_eq!(
+            case_relative(Path::new("/nowhere/case/0.orig/p")),
+            "0.orig/p"
+        );
+        assert_eq!(case_relative(Path::new("/nowhere/case/1e-05/p")), "1e-05/p");
+        assert_eq!(
+            case_relative(Path::new("/nowhere/case/processor1/100/phi.gz")),
+            "processor1/100/phi.gz"
+        );
+    }
+
+    /// #176: counts in messages use the singular for exactly one.
+    #[test]
+    fn test_issue_176_counts_use_singular_and_plural() {
+        assert_eq!(count_of(0, "cell", "cells"), "0 cells");
+        assert_eq!(count_of(1, "cell", "cells"), "1 cell");
+        assert_eq!(count_of(2, "entry", "entries"), "2 entries");
+        assert_eq!(count_of(1, "entry", "entries"), "1 entry");
+    }
+
     /// Issue #151 review: every path inside the case keeps its case-relative path — multi-region
     /// meshes, processor folders and `0.orig` — and only a path outside any case is the bare
     /// file name.
@@ -1105,5 +1264,33 @@ mod tests {
             err.detail.contains("faceCompactList") && err.to_string().contains("writeFormat ascii"),
             "{err}"
         );
+    }
+
+    /// The fast label-list reader and the reference reader agree, including on a list large
+    /// enough to be parsed in parallel, comments, bad tokens and miscounted lists.
+    #[test]
+    fn test_fast_label_list_reader_agrees_with_the_reference_reader() {
+        let header = "/*--- banner ---*/\nFoamFile\n{\n    version 2.0;\n    format ascii;\n    class labelList;\n    object owner;\n}\n// ***\n\n";
+        let big: String = (0..100_000)
+            .map(|i| format!("{}\n", i * 3 % 1000))
+            .collect();
+        let cases = [
+            format!("{header}100000\n(\n{big})\n"),
+            format!("{header}3(1 2 3)\n"),
+            format!("{header}3\n(\n1\n2 // two\n3\n)\n"),
+            format!("{header}3\n(\n1\n2\n)\n"),
+            format!("{header}3\n(\n1\nx\n3\n)\n"),
+            format!("{header}3\n(\n1\n2\n3\n"),
+            format!("{header}0\n(\n)\n"),
+            "3\n(\n1\n2\n3\n)\n".to_string(),
+        ];
+        for text in &cases {
+            assert_eq!(
+                parse_label_list(text),
+                parse_label_list_reference(text),
+                "first 60 chars: {:?}",
+                &text[..60.min(text.len())]
+            );
+        }
     }
 }

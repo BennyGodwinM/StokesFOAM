@@ -11,6 +11,7 @@
 //! per-triangle highlight computation (the parts that can be asserted) have unit tests below.
 
 use geometry::mesh::TriangleMesh;
+use std::sync::Arc;
 use wgpu::util::DeviceExt;
 
 #[repr(C)]
@@ -278,8 +279,80 @@ impl OrbitCamera {
 pub struct MeshViewport {
     id: u64,
     camera: OrbitCamera,
-    vertex_data: Vec<Vertex>,
+    /// `[mesh part][overlay part]`. Shared (`Arc`) so handing it to the paint callback after a
+    /// change costs a reference count, not a copy of up to tens of millions of vertices.
+    vertex_data: Arc<Vec<Vertex>>,
     dirty: bool,
+    /// What `vertex_data` was built from (`set_mesh`/`set_highlight_overlay` callers) so a
+    /// per-frame call with unchanged inputs is a cheap no-op instead of a full rebuild plus a
+    /// GPU re-upload. `None` after `set_colored_mesh` or before the first mesh.
+    built: Option<BuiltFrom>,
+    /// Vertices of the mesh part (the overlay part follows it).
+    mesh_part_len: usize,
+    /// `set_mesh` was called for the mesh already built while an overlay is drawn: the overlay
+    /// is dropped at the next read unless `set_highlight_overlay` re-asserts it first (the
+    /// per-frame `set_mesh` + `set_highlight_overlay` pair then changes nothing at all).
+    overlay_reset_pending: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BuiltFrom {
+    mesh: MeshKey,
+    overlay: Option<MeshKey>,
+}
+
+/// A cheap identity for a mesh: where its buffers live, how long they are, and a hash of up to
+/// [`KEY_SAMPLES`] evenly spaced vertices and triangles. Meshes in the application are replaced
+/// (import, repair, remesh), not patched in place, so a changed mesh changes at least one of
+/// these.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MeshKey {
+    vertices_ptr: usize,
+    vertices_len: usize,
+    triangles_ptr: usize,
+    triangles_len: usize,
+    sample: u64,
+}
+
+const KEY_SAMPLES: usize = 256;
+
+fn mesh_key(mesh: &TriangleMesh) -> MeshKey {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = FNV_OFFSET;
+    let mut mix = |word: u64| {
+        hash = (hash ^ word).wrapping_mul(FNV_PRIME);
+    };
+    let step = |len: usize| (len / KEY_SAMPLES).max(1);
+    let vertex_step = step(mesh.vertices.len());
+    for v in mesh.vertices.iter().step_by(vertex_step) {
+        for c in v {
+            mix(u64::from(c.to_bits()));
+        }
+    }
+    if let Some(v) = mesh.vertices.last() {
+        for c in v {
+            mix(u64::from(c.to_bits()));
+        }
+    }
+    let triangle_step = step(mesh.triangles.len());
+    for t in mesh.triangles.iter().step_by(triangle_step) {
+        for i in t {
+            mix(u64::from(*i));
+        }
+    }
+    if let Some(t) = mesh.triangles.last() {
+        for i in t {
+            mix(u64::from(*i));
+        }
+    }
+    MeshKey {
+        vertices_ptr: mesh.vertices.as_ptr() as usize,
+        vertices_len: mesh.vertices.len(),
+        triangles_ptr: mesh.triangles.as_ptr() as usize,
+        triangles_len: mesh.triangles.len(),
+        sample: hash,
+    }
 }
 
 static NEXT_VIEWPORT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -292,8 +365,11 @@ impl MeshViewport {
         Self {
             id: NEXT_VIEWPORT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             camera: OrbitCamera::default(),
-            vertex_data: Vec::new(),
+            vertex_data: Arc::new(Vec::new()),
             dirty: true,
+            built: None,
+            mesh_part_len: 0,
+            overlay_reset_pending: false,
         }
     }
 
@@ -310,8 +386,27 @@ impl MeshViewport {
         self.camera.distance = (extent * 2.0).max(1.0);
     }
 
+    /// Draws `mesh` plainly and fits the camera to it. Called every frame by the Mesh
+    /// Workspace: when `mesh` is the one already built this is a no-op (the camera is only
+    /// re-fitted when the mesh itself changes, so the user's zoom survives between frames).
     pub fn set_mesh(&mut self, mesh: &TriangleMesh) {
-        self.vertex_data = build_vertex_data_with_overlay(mesh, None);
+        let key = mesh_key(mesh);
+        if let Some(built) = &self.built {
+            if built.mesh == key {
+                if built.overlay.is_some() {
+                    self.overlay_reset_pending = true;
+                }
+                return;
+            }
+        }
+        let surface = crate::theme::rgb_f32(crate::theme::DARK.mesh_surface);
+        self.vertex_data = Arc::new(build_part(mesh, |_| surface));
+        self.mesh_part_len = self.vertex_data.len();
+        self.built = Some(BuiltFrom {
+            mesh: key,
+            overlay: None,
+        });
+        self.overlay_reset_pending = false;
         self.fit_camera(mesh);
         self.dirty = true;
     }
@@ -321,39 +416,82 @@ impl MeshViewport {
     /// camera to it. A triangle with no colour given is drawn in the plain surface colour.
     pub fn set_colored_mesh(&mut self, mesh: &TriangleMesh, triangle_colors: &[[f32; 3]]) {
         let surface = crate::theme::rgb_f32(crate::theme::DARK.mesh_surface);
-        let mut out = Vec::with_capacity(mesh.triangles.len() * 3);
-        for (i, tri) in mesh.triangles.iter().enumerate() {
-            let [a, b, c] = tri.map(|idx| mesh.vertices[idx as usize]);
-            let normal = flat_normal(a, b, c);
-            let color = triangle_colors.get(i).copied().unwrap_or(surface);
-            for v in [a, b, c] {
-                out.push(Vertex {
-                    position: v,
-                    normal,
-                    color,
-                });
-            }
-        }
-        self.vertex_data = out;
+        self.vertex_data = Arc::new(build_part(mesh, |i| {
+            triangle_colors.get(i).copied().unwrap_or(surface)
+        }));
+        self.mesh_part_len = self.vertex_data.len();
+        self.built = None;
+        self.overlay_reset_pending = false;
         self.fit_camera(mesh);
         self.dirty = true;
     }
 
     /// How many triangles the viewport currently draws.
     pub fn triangle_count(&self) -> usize {
-        self.vertex_data.len() / 3
+        self.visible_vertex_count() / 3
     }
 
     /// The colour of drawn triangle `index`, if it exists.
     pub fn triangle_color(&self, index: usize) -> Option<[f32; 3]> {
+        if index * 3 >= self.visible_vertex_count() {
+            return None;
+        }
         self.vertex_data.get(index * 3).map(|v| v.color)
+    }
+
+    fn visible_vertex_count(&self) -> usize {
+        if self.overlay_reset_pending {
+            self.mesh_part_len
+        } else {
+            self.vertex_data.len()
+        }
+    }
+
+    /// Applies a deferred `set_mesh` that was not followed by `set_highlight_overlay`.
+    fn settle(&mut self) {
+        if !self.overlay_reset_pending {
+            return;
+        }
+        self.overlay_reset_pending = false;
+        Arc::make_mut(&mut self.vertex_data).truncate(self.mesh_part_len);
+        if let Some(built) = &mut self.built {
+            built.overlay = None;
+        }
+        self.dirty = true;
     }
 
     /// TOR-02-Yo3vqyT: draws `mesh` normally plus `highlight` (the faces of exactly the cells
     /// that failed the selected Mesh Check row, from `meshing::poly_topology`) highlighted on
-    /// top. `None` clears the highlight. Does not move the camera.
+    /// top. `None` clears the highlight. Does not move the camera. Called every frame: an
+    /// unchanged `mesh`/`highlight` pair rebuilds and re-uploads nothing, and a changed
+    /// highlight rebuilds only the overlay part.
     pub fn set_highlight_overlay(&mut self, mesh: &TriangleMesh, highlight: Option<&TriangleMesh>) {
-        self.vertex_data = build_vertex_data_with_overlay(mesh, highlight);
+        let key = mesh_key(mesh);
+        let overlay_key = highlight.map(mesh_key);
+        let highlight_color = crate::theme::rgb_f32(crate::theme::DARK.mesh_highlight);
+        match &mut self.built {
+            Some(built) if built.mesh == key => {
+                self.overlay_reset_pending = false;
+                if built.overlay == overlay_key {
+                    return;
+                }
+                let data = Arc::make_mut(&mut self.vertex_data);
+                data.truncate(self.mesh_part_len);
+                if let Some(overlay) = highlight {
+                    data.extend(build_part(overlay, |_| highlight_color));
+                }
+                built.overlay = overlay_key;
+            }
+            _ => {
+                self.vertex_data = Arc::new(build_vertex_data_with_overlay(mesh, highlight));
+                self.mesh_part_len = mesh.triangles.len() * 3;
+                self.built = Some(BuiltFrom {
+                    mesh: key,
+                    overlay: overlay_key,
+                });
+                self.overlay_reset_pending = false;
+            }
+        }
         self.dirty = true;
     }
 
@@ -412,9 +550,10 @@ impl MeshViewport {
 
         let aspect = rect.width() / rect.height().max(1.0);
         let view_proj = self.camera.view_proj(aspect).to_cols_array_2d();
+        self.settle();
         let vertex_data = if self.dirty {
             self.dirty = false;
-            Some(self.vertex_data.clone())
+            Some(Arc::clone(&self.vertex_data))
         } else {
             None
         };
@@ -438,7 +577,7 @@ impl MeshViewport {
 struct MeshPaintCallback {
     viewport_id: u64,
     view_proj: [[f32; 4]; 4],
-    vertex_data: Option<Vec<Vertex>>,
+    vertex_data: Option<Arc<Vec<Vertex>>>,
     target_format: wgpu::TextureFormat,
 }
 
@@ -467,7 +606,7 @@ impl egui_wgpu::CallbackTrait for MeshPaintCallback {
         if let Some(data) = &self.vertex_data {
             let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("mesh_viewport_vertex_buffer"),
-                contents: bytemuck::cast_slice(data),
+                contents: bytemuck::cast_slice(data.as_slice()),
                 usage: wgpu::BufferUsages::VERTEX,
             });
             resources
@@ -515,21 +654,47 @@ pub(crate) fn build_vertex_data_with_overlay(
 ) -> Vec<Vertex> {
     let surface = crate::theme::rgb_f32(crate::theme::DARK.mesh_surface);
     let highlight = crate::theme::rgb_f32(crate::theme::DARK.mesh_highlight);
-    let overlay_len = overlay.map_or(0, |o| o.triangles.len());
-    let mut out = Vec::with_capacity((mesh.triangles.len() + overlay_len) * 3);
-    for (source, color) in [(Some(mesh), surface), (overlay, highlight)] {
-        let Some(source) = source else { continue };
-        for tri in &source.triangles {
-            let [a, b, c] = tri.map(|idx| source.vertices[idx as usize]);
-            let normal = flat_normal(a, b, c);
-            for v in [a, b, c] {
-                out.push(Vertex {
-                    position: v,
-                    normal,
-                    color,
-                });
-            }
+    let mut out = build_part(mesh, |_| surface);
+    if let Some(overlay) = overlay {
+        out.extend(build_part(overlay, |_| highlight));
+    }
+    out
+}
+
+/// The flat vertex triplets of every triangle of `source`, triangle `i` in `color(i)`. Each
+/// triangle fills its own three slots, so large meshes are split over the worker threads with
+/// a result identical to the serial loop.
+fn build_part(source: &TriangleMesh, color: impl Fn(usize) -> [f32; 3] + Sync) -> Vec<Vertex> {
+    use parallel::prelude::*;
+    let fill = |(i, (tri, slots)): (usize, (&[u32; 3], &mut [Vertex]))| {
+        let [a, b, c] = tri.map(|idx| source.vertices[idx as usize]);
+        let normal = flat_normal(a, b, c);
+        let color = color(i);
+        for (slot, position) in slots.iter_mut().zip([a, b, c]) {
+            *slot = Vertex {
+                position,
+                normal,
+                color,
+            };
         }
+    };
+    let mut out = vec![<Vertex as bytemuck::Zeroable>::zeroed(); source.triangles.len() * 3];
+    if parallel::worth_parallel(source.triangles.len()) {
+        parallel::install(|| {
+            source
+                .triangles
+                .par_iter()
+                .zip(out.par_chunks_mut(3))
+                .enumerate()
+                .for_each(fill);
+        });
+    } else {
+        source
+            .triangles
+            .iter()
+            .zip(out.chunks_mut(3))
+            .enumerate()
+            .for_each(fill);
     }
     out
 }
@@ -671,5 +836,106 @@ mod tests {
             Some(crate::theme::rgb_f32(crate::theme::DARK.mesh_surface))
         );
         assert_eq!(viewport.camera.pivot, [0.5, 0.5, 0.5]);
+    }
+
+    fn tetra() -> TriangleMesh {
+        TriangleMesh {
+            vertices: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+            ],
+            triangles: vec![[0, 1, 2], [0, 2, 3], [0, 3, 1]],
+        }
+    }
+
+    /// The Mesh Workspace calls `set_mesh` + `set_highlight_overlay` every frame: with
+    /// unchanged inputs nothing is rebuilt or re-uploaded, and the user's zoom is kept.
+    #[test]
+    fn test_per_frame_set_mesh_and_overlay_are_noops_when_unchanged() {
+        let mesh = tetra();
+        let overlay = TriangleMesh {
+            vertices: vec![[5.0, 0.0, 0.0], [6.0, 0.0, 0.0], [5.0, 1.0, 0.0]],
+            triangles: vec![[0, 1, 2]],
+        };
+        let mut viewport = MeshViewport::new();
+        viewport.set_mesh(&mesh);
+        viewport.set_highlight_overlay(&mesh, Some(&overlay));
+        assert_eq!(viewport.triangle_count(), 4);
+        viewport.dirty = false;
+        viewport.camera.distance = 123.0;
+        let before = Arc::as_ptr(&viewport.vertex_data);
+        for _ in 0..3 {
+            viewport.set_mesh(&mesh);
+            viewport.set_highlight_overlay(&mesh, Some(&overlay));
+        }
+        assert!(
+            !viewport.dirty,
+            "unchanged inputs must not trigger a re-upload"
+        );
+        assert_eq!(Arc::as_ptr(&viewport.vertex_data), before);
+        assert_eq!(viewport.camera.distance, 123.0);
+        assert_eq!(viewport.triangle_count(), 4);
+    }
+
+    /// A lone `set_mesh` after an overlay still clears the overlay, and clearing the overlay
+    /// or changing it rebuilds just what changed.
+    #[test]
+    fn test_overlay_changes_are_applied_exactly() {
+        let mesh = tetra();
+        let overlay = TriangleMesh {
+            vertices: vec![[5.0, 0.0, 0.0], [6.0, 0.0, 0.0], [5.0, 1.0, 0.0]],
+            triangles: vec![[0, 1, 2]],
+        };
+        let other = TriangleMesh {
+            vertices: vec![[7.0, 0.0, 0.0], [8.0, 0.0, 0.0], [7.0, 1.0, 0.0]],
+            triangles: vec![[0, 1, 2], [0, 2, 1]],
+        };
+        let highlight = crate::theme::rgb_f32(crate::theme::DARK.mesh_highlight);
+        let mut viewport = MeshViewport::new();
+        viewport.set_highlight_overlay(&mesh, Some(&overlay));
+        assert_eq!(viewport.triangle_count(), 4);
+        viewport.set_highlight_overlay(&mesh, Some(&other));
+        assert_eq!(viewport.triangle_count(), 5);
+        assert_eq!(viewport.triangle_color(4), Some(highlight));
+        assert_eq!(viewport.vertex_data[9].position, [7.0, 0.0, 0.0]);
+        viewport.set_mesh(&mesh);
+        assert_eq!(
+            viewport.triangle_count(),
+            3,
+            "set_mesh alone clears the overlay"
+        );
+        assert_eq!(viewport.triangle_color(3), None);
+        viewport.set_highlight_overlay(&mesh, None);
+        assert_eq!(viewport.triangle_count(), 3);
+        // A different mesh rebuilds everything.
+        viewport.set_highlight_overlay(&other, None);
+        assert_eq!(viewport.triangle_count(), 2);
+        // Matches the reference builder byte for byte.
+        let expected = build_vertex_data_with_overlay(&mesh, Some(&overlay));
+        viewport.set_highlight_overlay(&mesh, Some(&overlay));
+        assert_eq!(
+            bytemuck::cast_slice::<Vertex, u8>(viewport.vertex_data.as_slice()),
+            bytemuck::cast_slice::<Vertex, u8>(&expected)
+        );
+    }
+
+    /// Large meshes are built over several threads; the result is the serial result.
+    #[test]
+    fn test_parallel_vertex_build_matches_serial_for_large_meshes() {
+        let mesh = geometry::fixtures::uv_sphere(160, 160);
+        assert!(mesh.triangles.len() > parallel::MIN_PARALLEL_ELEMENTS);
+        let built = build_vertex_data_with_overlay(&mesh, Some(&mesh));
+        assert_eq!(built.len(), mesh.triangles.len() * 6);
+        let surface = crate::theme::rgb_f32(crate::theme::DARK.mesh_surface);
+        for (i, tri) in mesh.triangles.iter().enumerate().step_by(97) {
+            let [a, b, c] = tri.map(|idx| mesh.vertices[idx as usize]);
+            let normal = flat_normal(a, b, c);
+            for (k, p) in [a, b, c].into_iter().enumerate() {
+                let v = built[i * 3 + k];
+                assert_eq!((v.position, v.normal, v.color), (p, normal, surface));
+            }
+        }
     }
 }

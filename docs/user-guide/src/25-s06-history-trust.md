@@ -1,0 +1,297 @@
+---
+title: "S-06 History & Trust"
+---
+
+# S-06 History & Trust {#sec:s06}
+
+The **History & Trust** tab (page heading `History & Trust`) is the audit trail of the project. It lists every recorded change, lets you suppress a Case Setup change and rebuild the case without it, runs a mesh-convergence study, and shows a credibility record for each run.
+
+It has three regions, top to bottom: the change history, the **Mesh Convergence / GCI Study** and the **Credibility Record**.
+
+::: note
+**Rollback is engine-only in this release.** The libraries behind "Roll back to here" and "Undo rollback" exist (@sec:s06-rollback), but the screen has no such buttons. This chapter describes what you can do today. Rollback appears only in a section marked Planned and never in a procedure.
+:::
+
+## Purpose
+
+- Show what changed, from what, to what and when.
+- Remove the effect of an earlier Case Setup edit without undoing later ones.
+- Quantify discretisation error with a three-mesh study.
+- Record how far a run can be trusted, and attach that record to the report.
+
+## The change history
+
+The tab re-reads the history file every time you open it. The history is stored in `<project>.history.jsonl` (Chapter 53).
+
+### States
+
+| State | What you see |
+|---|---|
+| **Loading** | `Loading change history…`. It resolves within the same frame. |
+| **Empty** | `No changes recorded yet for this case.` |
+| **Error** | `Could not load the change history: the history log could not be read (<detail>).` / `Open the project folder to check for a lock file.` with **Retry**. |
+| **Populated** | `N changes recorded` and the table. |
+
+: States. {#tbl:25-1-states}
+
+![The Empty state.](img/screens/s06-history-empty-dark.png){#fig:s06-empty width=90%}
+
+*Source: StokesFOAM 0.1.0, dark theme. Values shown depend on the project and the OpenFOAM installation used.*
+
+![The Populated state with the change table.](img/screens/s06-history-populated-dark.png){#fig:s06-populated width=90%}
+
+*Source: StokesFOAM 0.1.0, dark theme. Values shown depend on the project and the OpenFOAM installation used.*
+
+### The table
+
+| Column | Content |
+|---|---|
+| **#** | The ordinal of the entry, from 1. Suppression and restoration entries take ordinals too. |
+| **Field** | What changed, for example `Inlet velocity (m/s)` or `Patch role (wing)`. |
+| **Old → New** | The value before and after. A missing value shows a dash. |
+| **Time (UTC)** | When it was recorded. Hover shows the full timestamp. |
+| **Actions** | **Suppress this change** or **Restore this change**; the label `Suppressed`; `—` or `Not suppressible yet`. |
+
+: The table. {#tbl:25-2-the-table}
+
+The history records these kinds of event:
+
+| Source | Example |
+|---|---|
+| Case Setup field edits | `Inlet velocity (m/s)`, `Patch role (wing)`, `Turbulence model` (Chapter 22). |
+| Project edits | Geometry, patch, domain, refinement box, material point, mesh setting and core-count edits. |
+| Mesh runs | The resolution the run used (Chapter 21). |
+| Gate overrides | `Mesh quality gate overridden`, with your justification. |
+| Suppression and restoration records | Created by the actions below. |
+
+: The table. {#tbl:25-3-the-table}
+
+Entries are never rewritten or deleted. A suppression adds a new entry.
+
+### What can be suppressed
+
+Only Case Setup field edits can be suppressed in this release. Other rows show `—` (mesh runs, overrides, and records) or `Not suppressible yet` (geometry, patch, domain, refinement-box, material-point, mesh-setting and core-count edits). A line under the table says: `Entries marked "—" or "Not suppressible yet" cannot be suppressed: only Case Setup values can be, because the case is rebuilt from them. Rolling back geometry and mesh-setting edits is not available yet.`
+
+### Procedure: suppress a change
+
+1. Open **History & Trust**.
+2. In the row of the change, click **Suppress this change**.
+3. In the dialog **Suppress change #N?** read: `This rebuilds the case as if change #N (<field: old → new>) had never been made. The suppression is recorded as a new change-history entry; "Restore this change" on its row brings it back.`
+4. Click **Suppress**. **Cancel** has focus when the dialog opens, and Escape cancels. Focus returns to the row's button on close.
+
+**Expected result.** A report appears above the table, titled `Change #N suppressed — case rebuilt`. It lists `Fields changed as a result:` in a two-column table (**Field**, **Before → After**), or `No field changed as a result.` The row now shows `Suppressed` and the button **Restore this change**. A new row records the suppression.
+
+The report then says what happened to the case:
+
+| Text | Meaning |
+|---|---|
+| `Case Setup now holds the rebuilt values.` | The wizard values changed. The case files were not yet written, or Solve is still needed. |
+| `The case dictionaries were rewritten with the rebuilt values.` | The case had been solved, and its files were rewritten. |
+| `The rebuilt case is not valid yet: <problem>` / `Open Case Setup to fix it, then click Solve to write the case.` | The values no longer validate, for example because a role is now missing. |
+| `Could not suppress change #N: the case cannot take the rebuilt values (<problem>).` | The suppression was not applied. |
+
+: Procedure: suppress a change. {#tbl:25-4-procedure-suppress-a-change}
+
+### Dependencies
+
+A value change can depend on an earlier change. An inlet-velocity edit depends on the change that gave a patch the Inlet or Freestream role. If you try to suppress the role change, the dialog is titled `Change #X depends on change #N` and says that change #X applies to patch "<p>", whose role was set by change #N. The dialog lists each dependent change and ends: `"Resolve and Suppress" clears that dependency on change #N, then suppresses it. Resolve this before suppressing.` Click **Resolve and Suppress**, or **Cancel**. When several changes depend on it, the title reads `Changes #X, #Y depend on change #N`. The report afterwards says `Change #X no longer depends on change #N.` for each one.
+
+### Procedure: restore a change
+
+1. In the row marked `Suppressed`, click **Restore this change**. No confirmation is asked: a restore is itself the undo of a suppression, and suppressing again undoes it.
+
+**Expected result.** The case is rebuilt with the change in place, a restoration entry is added, and the report reads `Change #N restored — case rebuilt`.
+
+::: warning
+A suppression rewrites Case Setup values and, if the case had been solved, the case dictionaries. Results of runs already made do not change, and they no longer match the case. Run again after a suppression.
+:::
+
+## Mesh Convergence / GCI Study
+
+This region answers: how much does the result change when the mesh gets finer? It meshes and solves the case on three meshes, computes the Grid Convergence Index (GCI), and gives a pass or fail against a tolerance you set.
+
+### Method
+
+With three meshes of cell counts $N_1 > N_2 > N_3$, the representative cell sizes are $h_i = N_i^{-1/3}$ and the refinement ratios $r_{21} = h_2/h_1$ and $r_{32} = h_3/h_2$. The apparent order $p$ is found by fixed-point iteration, the extrapolated value $\phi_\text{ext}$ from the two finest meshes, and
+
+$$\mathrm{GCI}_{21} = \frac{F_s\, e_{a,21}}{r_{21}^{\,p} - 1},\qquad F_s = 1.25,\qquad e_{a,21} = \left|\frac{\phi_1 - \phi_2}{\phi_1}\right|.$$
+
+This follows Celik, Ghia, Roache et al. [@celik2008]. $\phi_i$ is the output quantity (Cd, Cl or Cm) on mesh $i$. The asymptotic-range check evaluates $\mathrm{GCI}_{32}/(r_{21}^{\,p}\,\mathrm{GCI}_{21})$, which passes when it lies within 0.10 of 1. The verdict passes when $\mathrm{GCI}_{21}$ is at most the tolerance.
+
+### States
+
+Before a study: `No convergence study yet for this case.` and the button **New Convergence Study…**.
+
+### Procedure: run a study
+
+1. Click **New Convergence Study…**.
+2. In the form **New Convergence Study** set:
+
+   | Field | Default | Range | Meaning |
+   |---|---|---|---|
+   | **Refinement ratio** | `√2 (1.41)` | `√2 (1.41)` or `2.0` | Ratio between successive meshes. |
+   | **Output quantities** | Cd on | Cd, Cl, Cm | The quantities the study evaluates. |
+   | **GCI tolerance (%)** | 3 | greater than 0 and at most 100 | The pass threshold. |
+
+3. Click **Start study** (or **Cancel**).
+
+**Expected result.** `Preparing meshes — copying the case for the three-mesh study…`, then `Running convergence study — mesh N of 3: <stage>`. A table lists each mesh with **Mesh**, **Cells** and **Status**: `Queued`, `Meshing`, `Solving`, `Done` or `Failed — <why>`. **Cancel study** stops it. The study uses the installation chosen in Settings and the core count of the Mesh screen. It works on copies of the case in folders named `convergence-study-<id>`, created beside the base case (Chapter 53).
+
+When it ends, each quantity gets a line:
+
+`GCI = X% · p = Y · Asymptotic range: Pass/Fail (ratio R, band ±10%) · Verdict: Pass/Fail (tolerance T%)`
+
+A study refuses to compute and says why when two meshes give the same value, a value is zero, or the order iteration does not converge.
+
+::: warning
+A study meshes and solves three times. On a fine base mesh it can take hours and large disk space. Start from the coarsest mesh that is still meaningful.
+:::
+
+## Credibility Record
+
+The card **Credibility Record** summarises how far a run can be trusted. Click **View Credibility Record** (and **Hide Credibility Record**) to show or hide it. With no run, it says `No runs yet — run the solver to create a credibility record.`
+
+The list **Run** picks the run. The record has four items.
+
+| Item | Done when |
+|---|---|
+| **Mesh convergence (GCI)** | A completed convergence study exists for this case. |
+| **Iterative convergence** | The run ended `Converged`. |
+| **Code verification basis** | The case matches a reference in the library below. |
+| **Validation basis** | Measured data is attached. In this release nothing can be attached, so it is `Not Done`. |
+
+: Credibility Record. {#tbl:25-5-credibility-record}
+
+An item that is missing reads `Not Done — <reason>`, for example `Not Done — no completed convergence study for this case`.
+
+The reference library lists benchmark cases with their data source and tolerance: `roache-gci`, `flat-plate-forces`, `flat-plate-yplus`, `pipe-wedge` and `flat-plate-mach6`.
+
+**Attach to Report** adds the record to the Post-Processing report (toast: `Credibility record attached to the report.`). The record is stored in `<project>.credibility.json`.
+
+::: note
+A completed record states what was done. It does not certify that the solution is correct.
+:::
+
+
+## What the history records
+
+Every row comes from one of these sources. Case Setup rows carry the field names below, which is what you read in the **Field** column.
+
+| Source | Field text | Suppressible |
+|---|---|---|
+| Case Setup | `Patch role (<patch>)`, `Inlet velocity (m/s)`, `Turbulence intensity (%)`, `Turbulence length scale (m)`, `Kinematic viscosity (m^2/s)`, `Turbulence model`, `Monitor forces and moments` and the other wizard fields | Yes |
+| Geometry, patches, domain, refinement box, material point | A description of the edit, for example a patch name | `Not suppressible yet` |
+| Mesh settings and core count | A description of the edit | `Not suppressible yet` |
+| A mesh run | The resolution the run used | `—` |
+| A gate override | `Mesh quality gate overridden`, with your justification | `—` |
+| A suppression or restoration | A description naming the change | `—` |
+
+: What the history records. {#tbl:s06-sources}
+
+*Source: StokesFOAM 0.1.0 change-history kinds (Chapter 53).*
+
+A field edit that gives a patch a role also records that the patch was created by the change. Later edits that name the patch record that they refer to it. This is how a dependency is found: change #X depends on change #N when #X refers to a patch that #N created.
+
+## Worked example: suppress an inlet velocity edit
+
+You set the inlet velocity to 20 m/s (44.7 mph), solved, ran, then changed the velocity to 30 m/s (67.1 mph) and want to see the case without the second edit.
+
+1. Open **History & Trust**. Find the row `Inlet velocity (m/s)` with `20 → 30`. Suppose it is change #9.
+2. Click **Suppress this change** in that row.
+3. Read the dialog **Suppress change #9?** and click **Suppress**.
+4. Read the report `Change #9 suppressed — case rebuilt`. The table under **Fields changed as a result:** shows `Inlet velocity (m/s)` with `30 → 20`.
+5. Because the case had been solved, the report says `The case dictionaries were rewritten with the rebuilt values.`
+6. Go to **Run & Monitor** and run again. The earlier run record keeps its own results.
+
+**Expected result.** Case Setup shows 20 m/s. The history gains a row for the suppression, and row #9 shows `Suppressed` with **Restore this change**.
+
+## Worked example: a three-mesh study
+
+Take the drag coefficient on three meshes with $N_1 = 8.0$, $N_2 = 2.83$ and $N_3 = 1.0$ million cells (1 is the finest). The values are $\phi_1 = 0.2800$, $\phi_2 = 0.2850$ and $\phi_3 = 0.2962$. They are illustrative.
+
+1. Representative sizes: $h_i = N_i^{-1/3}$. Here $r_{21} = r_{32} = (8.0/2.83)^{1/3} = 1.41$, which is $\sqrt{2}$.
+2. Differences: $\epsilon_{21} = \phi_2 - \phi_1 = 0.0050$ and $\epsilon_{32} = \phi_3 - \phi_2 = 0.0112$.
+3. Apparent order for a constant ratio and monotone convergence: $p = \ln(\epsilon_{32}/\epsilon_{21}) / \ln r = \ln(2.24)/\ln(1.41) = 2.33$.
+4. Relative error: $e_{a,21} = |(\phi_1 - \phi_2)/\phi_1| = 0.0179$.
+5. $\mathrm{GCI}_{21} = 1.25 \times 0.0179 / (1.41^{2.33} - 1) = 0.0223 / 1.243 = 1.8\,\%$.
+
+The screen performs the steps and prints the result line. With the default tolerance of 3 %, this study passes. The screen shows the GCI, $p$, the asymptotic ratio and the verdict, not the intermediate values.
+
+*Source: Celik et al. 2008 procedure with $F_s = 1.25$ for three meshes. The cell counts and coefficients are illustrative and not output of a real run. The closed formula for $p$ holds only for a constant $r$ and monotone convergence; the screen uses the general fixed-point iteration.*
+
+## Study form validation
+
+| Message | Cause | Fix |
+|---|---|---|
+| `Choose at least one output quantity.` | All of Cd, Cl, Cm are unchecked. | Check at least one. |
+| `Tolerance must be a number greater than 0 and at most 100.` | The tolerance is empty, 0 or above 100. | Enter a value in (0, 100]. |
+| `Cannot start the convergence study: the project has no core count.` | No core count is set. | Enter a core count from 1 to 256 on the Mesh screen. |
+| `Cannot start the convergence study: <reason>.` | The base case is not ready, for example no mesh or no run. | Mesh the case, run the base case on Run & Monitor, then start again. |
+| `Convergence study failed: <reason>.` | A mesh or solve failed in the study. | Check that force coefficients are on in Case Setup and the case meshes on the Mesh tab. |
+| `The convergence study started but could not be saved: <reason>.` | `<project>.convergence.json` is not writable. | Check the project folder. The study results stay on screen. |
+| `Could not load the convergence studies: the study file could not be read.` | `<project>.convergence.json` is damaged or locked. | Open the project folder and check the file. |
+
+: Study messages. {#tbl:s06-study-messages}
+
+A study covers the latest run of the base case. The credibility record counts the study only for that run. If you run again afterwards, the item reads `Not Done` with a reason that says the latest study covers an earlier run.
+
+## Reading the credibility record
+
+Each item has one of these forms. A completed study reads `Done — <GCI>% (<quantity>), verdict <Pass or Fail> (tolerance <T>%)`. Any item without evidence reads `Not Done`, or `Not Done — <reason>`. The reasons are written in plain words, for example that no convergence study exists for the case, or that the latest study covers a different run.
+
+The report lines have the form `Credibility record — run <run-id>` followed by one line per item, `<Item label>: <status>`. They are appended to the exported report when you click **Attach to Report** (Chapter 24).
+
+::: note
+Code verification and validation bases are chosen per run and stored in `<project>.credibility.json`. The reference library names the benchmark; it does not run the benchmark for you.
+:::
+
+## Keyboard use
+
+- Tab moves through the row buttons, the study button, the credibility button and the toggle controls.
+- In both history dialogs, Tab stays inside the dialog and Escape picks **Cancel**.
+- After a dialog closes, focus returns to the button that opened it.
+
+## Frequently needed answers
+
+| Question | Answer |
+|---|---|
+| Can I delete an entry? | No. The log is append-only. Suppress the Case Setup edit instead. |
+| Does a suppression change my geometry? | No. Only Case Setup values are rebuilt. |
+| Does Edit > Undo write to the history? | Undoing an edit re-records it (Chapter 22). Undo and suppression are separate mechanisms. |
+| Why is my row `Not suppressible yet`? | It records a geometry, patch, domain, refinement-box, material-point, mesh-setting or core-count edit. |
+
+: Quick answers. {#tbl:s06-qa}
+
+## Planned: rollback and snapshots {#sec:s06-rollback}
+
+**New in this release (engine only).** Epic czhzI0d added the engine for rolling the whole project back to any recorded change. Its pieces are present in the libraries:
+
+- a snapshot of the project state after every recorded change, kept in `<project>.snapshots/` with large files stored once by content hash;
+- a rollback that appends a `rollback` entry (intended text `Rolled back to change #N`) and a `rollback_undo` entry to undo it, without rewriting older entries;
+- per-row text `Can be suppressed` or `Cannot be suppressed: <reason>`, and dependencies between changes of every kind;
+- a rule that a suppression or rollback is refused while a mesh or solver job runs, with `<job> is running. Stop it on Run & Monitoring (S-04) — or wait for it to finish — then try again.`
+
+**Not available.** The History & Trust screen of this release does not call this engine. There are no buttons **Roll back to here** or **Undo rollback**, no `Rolled back` label and no snapshot counter, and the application takes no snapshots. Do not look for them. Chapter 53 documents the file layout, and Chapter 54 the status.
+
+## Messages
+
+| Message | Cause | What to do |
+|---|---|---|
+| `Could not load the change history: the history log could not be read (<detail>).` | A damaged line or a locked file. | Check the project folder for a lock file; click **Retry**. |
+| `Project saves are held (change history unwritable)` | The history file cannot be written. | Fix the folder, or click **Save project anyway** (Chapter 26). |
+| `Change history is behind the saved project` | Edits exist in the project that the history lacks. | Review, then **Hide for now** or **Discard the record…**. |
+| `Could not record the override in the change history: <reason>.` | History not writable at override time. | Fix the folder, retry. |
+
+: Messages. {#tbl:25-6-messages}
+
+## Tips
+
+- Suppress to ask "what if this edit had not been made", then run again to see the effect.
+- Use the mesh-convergence study on the final configuration, not on a first guess.
+- Attach the credibility record to every report you share.
+
+## Common mistakes
+
+- Expecting a suppression to change an earlier run.
+- Reading a Pass verdict as proof. It states the discretisation error estimate only.
+- Running a study with a mesh so coarse that the three meshes are not in the asymptotic range.

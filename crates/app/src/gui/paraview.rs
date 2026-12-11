@@ -1065,7 +1065,7 @@ impl StokesFoamApp {
                     Command::RenderImages,
                 ],
             };
-            ui.menu_button("▾", |ui| {
+            ui.menu_button("More…", |ui| {
                 ui.set_min_width(260.0);
                 for &c in commands {
                     let state = self.paraview_available(origin, c);

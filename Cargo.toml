@@ -13,6 +13,7 @@ members = [
     "crates/post-processing",
     "crates/numerical-trust",
     "crates/paraview-bridge",
+    "crates/parallel",
 ]
 
 [workspace.package]

@@ -26,12 +26,18 @@ pub struct ReportContent {
     pub point_readout: Option<String>,
 }
 
+/// A cell count with its noun in the right number: "1 cell", "842,114 cells" (#176).
+pub fn cells_text(cell_count: usize) -> String {
+    format!(
+        "{} {}",
+        format_thousands(cell_count),
+        if cell_count == 1 { "cell" } else { "cells" }
+    )
+}
+
 /// The wireframe's Report Preview opening line.
 pub fn case_line(case_name: &str, solver: &str, cell_count: usize) -> String {
-    format!(
-        "Case: {case_name}, {solver}, {} cells.",
-        format_thousands(cell_count)
-    )
+    format!("Case: {case_name}, {solver}, {}.", cells_text(cell_count))
 }
 
 pub fn generate_report_text(content: &ReportContent) -> String {
@@ -101,6 +107,18 @@ pub fn write_report(path: &Path, text: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #176: a one-cell case reads "1 cell".
+    #[test]
+    fn test_issue_176_case_line_uses_singular_for_one_cell() {
+        assert_eq!(cells_text(1), "1 cell");
+        assert_eq!(cells_text(0), "0 cells");
+        assert_eq!(cells_text(1_000), "1,000 cells");
+        assert_eq!(
+            case_line("box", "simpleFoam", 1),
+            "Case: box, simpleFoam, 1 cell."
+        );
+    }
 
     #[test]
     fn test_generate_report_text_contains_case_name_cell_count_and_field_values() {

@@ -81,6 +81,68 @@ pub fn two_overlapping_parts_with_gaps() -> TriangleMesh {
         .expect("the fixture is valid ASCII STL")
 }
 
+/// A closed, outward-wound UV sphere of radius 1 centred at the origin, as a welded
+/// `TriangleMesh`: `n_lat` latitude bands and `n_lon` longitude segments, with one vertex at
+/// each pole, so `2 * n_lon * (n_lat - 1)` triangles. Deterministic — used by the performance
+/// tests and the `perf_bench` example to build million-triangle inputs.
+pub fn uv_sphere(n_lat: usize, n_lon: usize) -> TriangleMesh {
+    assert!(n_lat >= 2 && n_lon >= 3);
+    let mut vertices: Vec<[f32; 3]> = Vec::with_capacity((n_lat - 1) * n_lon + 2);
+    vertices.push([0.0, 0.0, 1.0]); // north pole
+    for i in 1..n_lat {
+        let theta = std::f64::consts::PI * i as f64 / n_lat as f64;
+        for j in 0..n_lon {
+            let phi = 2.0 * std::f64::consts::PI * j as f64 / n_lon as f64;
+            vertices.push([
+                (theta.sin() * phi.cos()) as f32,
+                (theta.sin() * phi.sin()) as f32,
+                theta.cos() as f32,
+            ]);
+        }
+    }
+    let south = vertices.len() as u32;
+    vertices.push([0.0, 0.0, -1.0]);
+    let ring = |i: usize, j: usize| -> u32 { 1 + ((i - 1) * n_lon + (j % n_lon)) as u32 };
+    let mut triangles: Vec<[u32; 3]> = Vec::with_capacity(2 * n_lon * (n_lat - 1));
+    for j in 0..n_lon {
+        triangles.push([0, ring(1, j), ring(1, j + 1)]);
+    }
+    for i in 1..n_lat - 1 {
+        for j in 0..n_lon {
+            let (a, b) = (ring(i, j), ring(i, j + 1));
+            let (c, d) = (ring(i + 1, j), ring(i + 1, j + 1));
+            triangles.push([a, c, d]);
+            triangles.push([a, d, b]);
+        }
+    }
+    for j in 0..n_lon {
+        triangles.push([south, ring(n_lat - 1, j + 1), ring(n_lat - 1, j)]);
+    }
+    TriangleMesh {
+        vertices,
+        triangles,
+    }
+}
+
+/// `mesh` as a binary STL byte buffer (80-byte header, count, 50 bytes per triangle, zero
+/// normals), the triangle-soup layout real exporters write: every triangle carries its own
+/// three vertex positions, so the importer's vertex welding has real work to do.
+pub fn binary_stl_bytes(mesh: &TriangleMesh) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(84 + 50 * mesh.triangles.len());
+    bytes.extend_from_slice(&[0u8; 80]);
+    bytes.extend_from_slice(&(mesh.triangles.len() as u32).to_le_bytes());
+    for tri in &mesh.triangles {
+        bytes.extend_from_slice(&[0u8; 12]);
+        for &i in tri {
+            for c in mesh.vertices[i as usize] {
+                bytes.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        bytes.extend_from_slice(&[0u8; 2]);
+    }
+    bytes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

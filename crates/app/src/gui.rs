@@ -53,6 +53,15 @@ const STOP_MENU_TEXT: &str = "Stop";
 const RUN_ACCELERATOR: (Option<Modifiers>, Code) = (None, Code::F5);
 const STOP_ACCELERATOR: (Option<Modifiers>, Code) = (Some(Modifiers::SHIFT), Code::F5);
 
+/// Issue #199: Edit > Undo (Ctrl+Z; Cmd+Z on macOS) and Edit > Redo (Ctrl+Y, the Windows
+/// standard). Ctrl+Shift+Z also redoes, but a menu item shows one accelerator, so only Ctrl+Y
+/// is displayed. They are plain items the app routes to the change history itself, not muda's
+/// predefined roles, which act on the focused control and never reach `do_undo`/`do_redo`.
+const UNDO_MENU_TEXT: &str = "Undo";
+const REDO_MENU_TEXT: &str = "Redo";
+const UNDO_ACCELERATOR: (Modifiers, Code) = (muda::accelerator::CMD_OR_CTRL, Code::KeyZ);
+const REDO_ACCELERATOR: (Modifiers, Code) = (Modifiers::CONTROL, Code::KeyY);
+
 /// TOR-01-pjmjYL8: File > Quit.
 const QUIT_MENU_TEXT: &str = "Quit";
 
@@ -72,6 +81,9 @@ struct NativeMenu {
     run_id: muda::MenuId,
     stop_id: muda::MenuId,
     quit_id: muda::MenuId,
+    /// Issue #199: Edit > Undo and Edit > Redo.
+    undo_id: muda::MenuId,
+    redo_id: muda::MenuId,
     /// Issue #53: View > Reset Layout.
     reset_layout_id: muda::MenuId,
     /// View > Open in ParaView (Ctrl+Shift+O) and File > ParaView Settings….
@@ -92,8 +104,8 @@ impl Drop for NativeMenu {
 }
 
 /// TOR-01-pjmjYL8 / TOR-01-i2wX5oD: a real native Windows menu bar with standard roles and
-/// accelerators — `egui` alone has no OS menu bar, hence `muda`. Predefined items like Undo are
-/// OS-handled and never need routing.
+/// accelerators — `egui` alone has no OS menu bar, hence `muda`. Predefined items like Cut and Copy are
+/// OS-handled and never need routing; Undo and Redo are routed (issue #199).
 fn build_native_menu() -> NativeMenu {
     // Unit tests build, inspect, and destroy native menus on parallel threads; the Win32 menu
     // calls behind `muda` are not safe to interleave, so tests serialize every one of them on
@@ -205,8 +217,24 @@ fn build_native_menu_unlocked() -> NativeMenu {
     let _ = file_menu.append(&quit_item);
 
     let edit_menu = Submenu::new("Edit", true);
-    let _ = edit_menu.append(&PredefinedMenuItem::undo(Some("Undo")));
-    let _ = edit_menu.append(&PredefinedMenuItem::redo(Some("Redo")));
+    let undo_item = MenuItem::new(
+        UNDO_MENU_TEXT,
+        true,
+        Some(Accelerator::new(
+            Some(UNDO_ACCELERATOR.0),
+            UNDO_ACCELERATOR.1,
+        )),
+    );
+    let redo_item = MenuItem::new(
+        REDO_MENU_TEXT,
+        true,
+        Some(Accelerator::new(
+            Some(REDO_ACCELERATOR.0),
+            REDO_ACCELERATOR.1,
+        )),
+    );
+    let _ = edit_menu.append(&undo_item);
+    let _ = edit_menu.append(&redo_item);
     let _ = edit_menu.append(&PredefinedMenuItem::separator());
     let _ = edit_menu.append(&PredefinedMenuItem::cut(Some("Cut")));
     let _ = edit_menu.append(&PredefinedMenuItem::copy(Some("Copy")));
@@ -261,6 +289,8 @@ fn build_native_menu_unlocked() -> NativeMenu {
         run_id: run_item.id().clone(),
         stop_id: stop_item.id().clone(),
         quit_id: quit_item.id().clone(),
+        undo_id: undo_item.id().clone(),
+        redo_id: redo_item.id().clone(),
         reset_layout_id: reset_layout_item.id().clone(),
         paraview_open_id: paraview_open_item.id().clone(),
         paraview_settings_id: paraview_settings_item.id().clone(),
@@ -278,6 +308,19 @@ fn open_project_shortcut_pressed(input: &egui::InputState) -> bool {
 /// read from egui's input like Ctrl+O.
 fn export_report_shortcut_pressed(input: &egui::InputState) -> bool {
     input.key_pressed(egui::Key::E) && input.modifiers.command && !input.modifiers.shift
+}
+
+/// Issue #199: Ctrl+Z undoes. Not with Shift (that is redo).
+fn undo_shortcut_pressed(input: &egui::InputState) -> bool {
+    input.key_pressed(egui::Key::Z) && input.modifiers.command && !input.modifiers.shift
+}
+
+/// Issue #199: Ctrl+Y and Ctrl+Shift+Z both redo.
+fn redo_shortcut_pressed(input: &egui::InputState) -> bool {
+    let command = input.modifiers.command;
+    command
+        && ((input.key_pressed(egui::Key::Y) && !input.modifiers.shift)
+            || (input.key_pressed(egui::Key::Z) && input.modifiers.shift))
 }
 
 /// Desktop conventions: F5 starts the solver (Run > Run), read from egui's input like Ctrl+O.
@@ -322,7 +365,7 @@ impl UndoDirection {
     fn shortcut(self) -> &'static str {
         match self {
             Self::Undo => "Ctrl+Z",
-            Self::Redo => "Ctrl+Shift+Z",
+            Self::Redo => "Ctrl+Y",
         }
     }
 }
@@ -490,6 +533,22 @@ fn project_file_path(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{name}.stokesfoam.json"))
 }
 
+/// Epic czhzI0d: what a history action running on its background thread hands back — the
+/// snapshotter it borrowed, and what it did.
+struct HistoryJobDone {
+    snapshotter: crate::case_snapshots::Snapshotter,
+    result: Result<crate::history_actions::Applied, ErrorBanner>,
+}
+
+/// Epic czhzI0d: a roll-back or suppression being carried out off the UI thread. The window is
+/// disabled behind it (`any_modal_open`), so nothing changes the case until it has finished.
+struct HistoryJob {
+    handle: std::thread::JoinHandle<HistoryJobDone>,
+    /// The case as it was, for the undo stack.
+    before: ProjectState,
+    request: crate::history_requests::HistoryRequest,
+}
+
 struct StokesFoamApp {
     mode: Mode,
     /// Issue #73: the colours last applied to the window (`None` until the first frame).
@@ -551,6 +610,17 @@ struct StokesFoamApp {
     /// Issue #49 / TOR-06-euXu5ZG: edits outside Case Setup not yet written to the change
     /// history, and when the last one was made (they are written once edits pause).
     pending_state_edits: crate::state_history::PendingEdits,
+    /// Epic czhzI0d: the case before the first of the queued edits and after the latest one — what
+    /// their snapshots are made from when they are written (`assign_state_snapshots`).
+    pending_state_before: Option<ProjectState>,
+    pending_state_after: Option<ProjectState>,
+    /// Epic czhzI0d: records and applies the snapshots of the open project; `None` with no project
+    /// open, or while a history action holds it on its background thread.
+    snapshotter: Option<crate::case_snapshots::Snapshotter>,
+    /// Epic czhzI0d: a roll-back or suppression being carried out on its background thread.
+    history_job: Option<HistoryJob>,
+    /// Epic czhzI0d: the snapshot count and size last read from the store, and when.
+    snapshot_stats: Option<(Instant, usize, f64)>,
     last_state_edit_at: Option<Instant>,
     /// Issue #49 review: a mouse button is down or a text field has focus — an edit may still
     /// be going on (a drag, a typed value), so its history entry and its project-file save are
@@ -909,6 +979,11 @@ impl StokesFoamApp {
             recovery_banner: None,
             project_banner: None,
             pending_state_edits: Default::default(),
+            pending_state_before: None,
+            pending_state_after: None,
+            snapshotter: None,
+            history_job: None,
+            snapshot_stats: None,
             last_state_edit_at: None,
             interaction_active: false,
             deferred_save: None,
@@ -1262,6 +1337,9 @@ impl StokesFoamApp {
     }
 
     fn do_undo(&mut self) {
+        if self.history_job.is_some() {
+            return;
+        }
         self.sync_project_core_count();
         let current = self.current_project_state();
         if let Some(previous) = self.undo.undo(current) {
@@ -1274,6 +1352,9 @@ impl StokesFoamApp {
     }
 
     fn do_redo(&mut self) {
+        if self.history_job.is_some() {
+            return;
+        }
         self.sync_project_core_count();
         let current = self.current_project_state();
         if let Some(next) = self.undo.redo(current) {
@@ -1499,6 +1580,18 @@ impl StokesFoamApp {
         let entries = crate::state_history::changes(before, after, &change_history::now_rfc3339());
         if !entries.is_empty() {
             self.pending_state_edits.push(entries);
+            // Epic czhzI0d: the snapshots of these edits are made from the case before the first
+            // and after the latest. A new surface starts being stored now, off the UI thread, so
+            // it is ready when the edit is written.
+            if self.pending_state_before.is_none() {
+                self.pending_state_before = Some(before.clone());
+            }
+            self.pending_state_after = Some(after.clone());
+            if let Some(snapshotter) = self.snapshotter.as_mut() {
+                if let Err(e) = snapshotter.is_ready(after) {
+                    tracing::warn!("snapshot: the geometry could not be stored ahead of time: {e}");
+                }
+            }
             self.last_state_edit_at = Some(self.now());
         }
     }
@@ -1556,18 +1649,38 @@ impl StokesFoamApp {
     /// edits were written (or there were none).
     fn append_pending_state_history(&mut self, report: bool) -> bool {
         if self.pending_state_edits.is_empty() {
+            self.clear_pending_state_snapshots();
             return true;
         }
-        let entries = self.pending_state_edits.take();
+        let original = self.pending_state_edits.take();
         let (Some(dir), Some(name)) = (
             self.open_project_dir.clone(),
             self.open_project_name.clone(),
         ) else {
             return true;
         };
+        // Epic czhzI0d: each entry gets the snapshot of the case right after it. A large surface
+        // still being stored on its background thread holds the entry back (never the frame).
+        let mut entries = original.clone();
+        match self.assign_state_snapshots(&mut entries, &dir, &name, false) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.pending_state_edits.requeue(original);
+                self.last_state_edit_at = Some(self.now());
+                if let Some(ctx) = &self.wake_ctx {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                }
+                return false;
+            }
+            Err(e) => {
+                entries = original.clone();
+                self.snapshots_not_kept(&e);
+            }
+        }
         match change_history::append_entries(&dir, &name, &entries) {
             Ok(()) => {
                 tracing::info!("change history: {} edit(s) recorded", entries.len());
+                self.clear_pending_state_snapshots();
                 self.history_caught_up();
                 true
             }
@@ -1582,10 +1695,100 @@ impl StokesFoamApp {
                         ctx.request_repaint();
                     }
                 }
-                self.pending_state_edits.requeue(entries);
+                // Without the snapshot data given above: they are made again on the retry.
+                self.pending_state_edits.requeue(original);
                 false
             }
         }
+    }
+
+    fn clear_pending_state_snapshots(&mut self) {
+        self.pending_state_before = None;
+        self.pending_state_after = None;
+    }
+
+    /// Epic czhzI0d (TOR-06-xNpQNiR): gives `entries` (the queued edits, about to be appended to
+    /// the history of `dir`/`name`) their category and a snapshot of the case after each, numbered
+    /// like the entry. `Ok(false)` while a large surface is still being stored (`wait` is false);
+    /// with `wait` the call blocks for it. With no snapshotter the entries are left as they are.
+    fn assign_state_snapshots(
+        &mut self,
+        entries: &mut [change_history::ChangeEntry],
+        dir: &Path,
+        name: &str,
+        wait: bool,
+    ) -> std::io::Result<bool> {
+        let (Some(snapshotter), Some(before), Some(after)) = (
+            self.snapshotter.as_mut(),
+            self.pending_state_before.as_ref(),
+            self.pending_state_after.as_ref(),
+        ) else {
+            return Ok(true);
+        };
+        if !wait && !(snapshotter.is_ready(before)? && snapshotter.is_ready(after)?) {
+            return Ok(false);
+        }
+        // A history that cannot even be counted cannot be appended to either: that failure is
+        // reported by the append, not as a snapshot problem.
+        let Ok(lines) = change_history::history_line_count(dir, name) else {
+            return Ok(true);
+        };
+        snapshotter.assign_project_edits(lines as u64 + 1, before, after, entries)?;
+        Ok(true)
+    }
+
+    /// Epic czhzI0d: the snapshot of the case after each of `entries` (Case Setup's committed
+    /// edits), numbered like the entries; see `assign_state_snapshots`.
+    fn assign_case_snapshots(
+        &mut self,
+        entries: &mut [change_history::ChangeEntry],
+        dir: &Path,
+        name: &str,
+    ) -> std::io::Result<()> {
+        if self.snapshotter.is_none() || self.open_project_dir.is_none() {
+            return Ok(());
+        }
+        let state = self.current_project_state();
+        let Ok(lines) = change_history::history_line_count(dir, name) else {
+            return Ok(());
+        };
+        match self.snapshotter.as_mut() {
+            Some(snapshotter) => snapshotter.assign_current(lines as u64 + 1, &state, entries),
+            None => Ok(()),
+        }
+    }
+
+    /// Epic czhzI0d: lends the History & Trust screen the snapshot store and the project as it
+    /// stands, for the entries its Case Setup suppress, restore and resolve record (they are
+    /// applied by the screen, so their snapshot is taken there). Not while a roll-back runs.
+    fn lend_legacy_snapshots(&mut self) {
+        if self.history_job.is_some() || self.history_trust.legacy_snapshots.is_some() {
+            return;
+        }
+        if let Some(snapshotter) = self.snapshotter.take() {
+            let base = self.current_project_state();
+            self.history_trust.legacy_snapshots =
+                Some(crate::screens::history_trust::LegacySnapshots { snapshotter, base });
+        }
+    }
+
+    fn take_back_legacy_snapshots(&mut self) {
+        if let Some(lent) = self.history_trust.legacy_snapshots.take() {
+            self.snapshotter = Some(lent.snapshotter);
+        }
+    }
+
+    /// Epic czhzI0d: snapshots could not be kept for edits being recorded; the edits are recorded
+    /// without them, and cannot be rolled back to or suppressed.
+    fn snapshots_not_kept(&mut self, error: &std::io::Error) {
+        tracing::error!("snapshots could not be kept: {error}");
+        self.project_banner = Some(ErrorBanner::new(
+            format!(
+                "The change history was written, but a snapshot of the case could not be kept                  ({error}), so the newest change cannot be rolled back to or suppressed."
+            ),
+            "Check the project folder is writable and the disk is not full; later changes keep              their snapshots once it is.",
+            "Dismiss",
+        ));
     }
 
     /// Issue #149: the change history cannot be written, so the project save waits for it (the
@@ -1756,6 +1959,7 @@ impl StokesFoamApp {
     fn leave_ahead_of_history(&mut self) -> std::io::Result<()> {
         self.save_project_anyway()?;
         let _ = self.pending_state_edits.take();
+        self.clear_pending_state_snapshots();
         let _ = self.case_setup.take_all_history();
         self.last_state_edit_at = None;
         self.history_behind = false;
@@ -1775,6 +1979,14 @@ impl StokesFoamApp {
         // Issue #49: edits made before these Case Setup ones are written first, in order.
         self.flush_state_history();
         let (dir, name) = self.project_dir_and_name();
+        // Epic czhzI0d: with the snapshot of the case after them (the originals are queued again
+        // if the write fails, so no half-made snapshot data stays on them).
+        let original = entries.clone();
+        let mut entries = entries;
+        if let Err(e) = self.assign_case_snapshots(&mut entries, &dir, &name) {
+            entries = original.clone();
+            self.snapshots_not_kept(&e);
+        }
         match change_history::append_entries(&dir, &name, &entries) {
             Ok(()) => {
                 tracing::info!("change history: {} field edit(s) recorded", entries.len());
@@ -1788,7 +2000,268 @@ impl StokesFoamApp {
                      will be saved with your next change.",
                     "Dismiss",
                 ));
-                self.case_setup.requeue_pending_history(entries);
+                self.case_setup.requeue_pending_history(original);
+            }
+        }
+    }
+
+    /// Epic czhzI0d (TOR-06-1nZkFiD): tells the user that the project was put back to how it was
+    /// before a roll-back or suppression the last session did not finish.
+    fn show_interrupted_history_action(&mut self) {
+        let mine = crate::history_actions::interrupted_banner();
+        self.recovery_banner = Some(match self.recovery_banner.take() {
+            None => mine,
+            Some(other) => ErrorBanner::new(
+                format!("{} {}", mine.problem, other.problem),
+                other.next_action,
+                "Dismiss",
+            ),
+        });
+    }
+
+    /// Epic czhzI0d: what the History & Trust screen is told each frame — the mesher or solver
+    /// that is running, and the size of the snapshot store (read at most every two seconds).
+    fn history_context(&mut self) -> crate::history_requests::HistoryContext {
+        let running_job = if self.mesh.state == MeshScreenState::Loading {
+            Some("The mesh run".to_string())
+        } else if self.run_monitoring.is_running() {
+            Some("The solver run".to_string())
+        } else {
+            None
+        };
+        let stale = self
+            .snapshot_stats
+            .is_none_or(|(at, _, _)| self.now().saturating_duration_since(at).as_secs() >= 2);
+        if stale && self.active_tab == 5 {
+            if let Some(snapshotter) = &self.snapshotter {
+                let store = snapshotter.store();
+                if let (Ok(count), Ok(bytes)) = (store.entry_count(), store.size_bytes()) {
+                    self.snapshot_stats = Some((self.now(), count, bytes as f64 / 1_000_000.0));
+                }
+            }
+        }
+        crate::history_requests::HistoryContext {
+            running_job,
+            snapshot_count: self.snapshot_stats.map(|(_, count, _)| count),
+            snapshot_megabytes: self.snapshot_stats.map(|(_, _, mb)| mb),
+        }
+    }
+
+    /// Epic czhzI0d: once a frame — finishes a roll-back or suppression whose background thread has
+    /// ended, hands the screen its context, and starts the request the screen left.
+    fn drive_history_requests(&mut self, ctx: &egui::Context) {
+        if let Some(job) = self.history_job.take() {
+            if job.handle.is_finished() {
+                self.finish_history_job(job);
+            } else {
+                self.history_job = Some(job);
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            }
+        }
+        self.history_trust.context = self.history_context();
+        if self.history_job.is_some() {
+            return;
+        }
+        if let Some(request) = self.history_trust.pending_request.take() {
+            self.start_history_request(request, ctx);
+        }
+    }
+
+    /// Epic czhzI0d: carries `request` out on a background thread (the surface is read, the case
+    /// rebuilt and checked, and the files written off the UI thread), after everything queued has
+    /// been written, so the history on disk is the history the action works from.
+    fn start_history_request(
+        &mut self,
+        request: crate::history_requests::HistoryRequest,
+        ctx: &egui::Context,
+    ) {
+        let refuse = |app: &mut Self, banner: ErrorBanner| {
+            app.history_trust.finish_request(Err(banner));
+        };
+        let (Some(dir), Some(name)) = (
+            self.open_project_dir.clone(),
+            self.open_project_name.clone(),
+        ) else {
+            return refuse(
+                self,
+                ErrorBanner::new(
+                    "Could not change the case from its history: no project is open.",
+                    "Open or create a project, then try again.",
+                    "Dismiss",
+                ),
+            );
+        };
+        if let Some(job) = self.history_context().running_job {
+            return refuse(
+                self,
+                crate::history_actions::refused_while_running(&job, &request),
+            );
+        }
+        // What the user typed or dragged last is part of the case: written first.
+        self.case_setup.commit_edits();
+        self.flush_case_history();
+        self.flush_state_history();
+        if self.history_hold || !self.unwritten_history().is_empty() {
+            return refuse(
+                self,
+                ErrorBanner::new(
+                    "Could not change the case from its history: the latest changes could not \
+                     be written to the change history yet. The case was left unchanged.",
+                    "Check the project folder is writable and the disk is not full, then try \
+                     again.",
+                    "Dismiss",
+                ),
+            );
+        }
+        let live = self.current_project_state();
+        if !project_file_path(&dir, &name).exists() {
+            self.save_project_file(live.clone());
+        }
+        // No queued save may land after the action's own.
+        self.writer.flush();
+        let reports = self.writer.drain_reports();
+        self.show_write_reports(reports);
+        let log = match change_history::ChangeLog::load(&dir, &name) {
+            Ok(log) => log,
+            Err(e) => {
+                return refuse(
+                    self,
+                    ErrorBanner::new(
+                        format!(
+                            "Could not change the case from its history: the change history \
+                             could not be read ({e}). The case was left unchanged."
+                        ),
+                        "Check the project folder, then reopen the project.",
+                        "Dismiss",
+                    ),
+                )
+            }
+        };
+        if !crate::history_actions::handles(&log, &request) {
+            return refuse(
+                self,
+                ErrorBanner::new(
+                    "This change is a Case Setup value, which is suppressed and restored from its \
+                     own row on the History & Trust table.",
+                    "Use the button on the change's row.",
+                    "Dismiss",
+                ),
+            );
+        }
+        let snapshotter = match self.snapshotter.take() {
+            Some(snapshotter) => snapshotter,
+            None => match crate::case_snapshots::Snapshotter::open(&dir, &name) {
+                Ok(snapshotter) => snapshotter,
+                Err(e) => {
+                    return refuse(
+                        self,
+                        ErrorBanner::new(
+                            format!(
+                                "Could not change the case from its history: the snapshots \
+                                 could not be opened ({e}). The case was left unchanged."
+                            ),
+                            "Check the project folder is writable, then reopen the project.",
+                            "Dismiss",
+                        ),
+                    )
+                }
+            },
+        };
+        let (before, wake, request_kept) = (live.clone(), ctx.clone(), request.clone());
+        let spawned = std::thread::Builder::new()
+            .name("stokesfoam-history".to_string())
+            .spawn(move || {
+                let (mut snapshotter, mut log) = (snapshotter, log);
+                let result = crate::history_actions::carry_out(
+                    &request,
+                    &live,
+                    &mut log,
+                    &mut snapshotter,
+                    &dir,
+                    &name,
+                    None,
+                );
+                wake.request_repaint();
+                HistoryJobDone {
+                    snapshotter,
+                    result,
+                }
+            });
+        match spawned {
+            Ok(handle) => {
+                self.history_job = Some(HistoryJob {
+                    handle,
+                    before,
+                    request: request_kept,
+                })
+            }
+            Err(e) => {
+                // The snapshotter went with the closure; the next use opens it again.
+                tracing::error!("history action could not start a thread: {e}");
+                refuse(
+                    self,
+                    ErrorBanner::new(
+                        "Could not change the case from its history: the operating system \
+                         refused a new thread. The case was left unchanged.",
+                        "Close other programs, then try again.",
+                        "Dismiss",
+                    ),
+                );
+            }
+        }
+    }
+
+    /// Epic czhzI0d: a roll-back or suppression has finished on its thread: the new case goes on
+    /// every screen, without counting as an edit, and the screen is told what happened.
+    fn finish_history_job(&mut self, job: HistoryJob) {
+        let done = match job.handle.join() {
+            Ok(done) => done,
+            Err(_) => {
+                tracing::error!("a history action stopped unexpectedly");
+                if let (Some(dir), Some(name)) = (&self.open_project_dir, &self.open_project_name) {
+                    self.snapshotter = crate::case_snapshots::Snapshotter::open(dir, name).ok();
+                }
+                self.history_trust_opened = false;
+                self.history_trust.finish_request(Err(ErrorBanner::new(
+                    "The roll-back or suppression stopped unexpectedly. If it had not finished, \
+                     it is undone the next time the project is opened.",
+                    "Reopen the project, then try again.",
+                    "Dismiss",
+                )));
+                return;
+            }
+        };
+        self.snapshotter = Some(done.snapshotter);
+        self.snapshot_stats = None;
+        // The table reads the history again the next frame it is shown.
+        self.history_trust_opened = false;
+        match done.result {
+            Ok(applied) => {
+                self.apply_state(&applied.state);
+                // The new values are the case, not edits to record.
+                self.case_setup.rebaseline_history();
+                self.undo.push(job.before);
+                self.resync_snapshot();
+                tracing::info!("history action done: {}", applied.outcome.summary);
+                // The mesh-currency check is told after every action: it marks the mesh out of
+                // date, or clears the mark when the case equals the state the mesh was built from.
+                let how = match job.request {
+                    crate::history_requests::HistoryRequest::RollBack { .. }
+                    | crate::history_requests::HistoryRequest::UndoRollback { .. } => {
+                        crate::mesh_currency::HowChanged::RolledBack
+                    }
+                    _ => crate::mesh_currency::HowChanged::Suppressed,
+                };
+                self.note_case_changed(
+                    applied.change_id,
+                    applied.outcome.summary.clone(),
+                    Some(how),
+                );
+                self.history_trust.finish_request(Ok(applied.outcome));
+            }
+            Err(banner) => {
+                tracing::warn!("history action refused: {}", banner.problem);
+                self.history_trust.finish_request(Err(banner));
             }
         }
     }
@@ -1815,17 +2288,28 @@ impl StokesFoamApp {
         ) else {
             return Ok(());
         };
-        let state_edits = self.pending_state_edits.take();
-        if !state_edits.is_empty() {
+        let original_state = self.pending_state_edits.take();
+        if !original_state.is_empty() {
+            let mut state_edits = original_state.clone();
+            if let Err(e) = self.assign_state_snapshots(&mut state_edits, &dir, &name, true) {
+                state_edits = original_state.clone();
+                self.snapshots_not_kept(&e);
+            }
             if let Err(e) = change_history::append_entries(&dir, &name, &state_edits) {
-                self.pending_state_edits.requeue(state_edits);
+                self.pending_state_edits.requeue(original_state);
                 return Err(e);
             }
         }
-        let case_edits = self.case_setup.take_all_history();
-        if !case_edits.is_empty() {
+        self.clear_pending_state_snapshots();
+        let original_case = self.case_setup.take_all_history();
+        if !original_case.is_empty() {
+            let mut case_edits = original_case.clone();
+            if let Err(e) = self.assign_case_snapshots(&mut case_edits, &dir, &name) {
+                case_edits = original_case.clone();
+                self.snapshots_not_kept(&e);
+            }
             if let Err(e) = change_history::append_entries(&dir, &name, &case_edits) {
-                self.case_setup.requeue_pending_history(case_edits);
+                self.case_setup.requeue_pending_history(original_case);
                 return Err(e);
             }
         }
@@ -2006,6 +2490,24 @@ impl StokesFoamApp {
                 "Dismiss",
             ));
         }
+        // Epic czhzI0d: the snapshots of this project (kept in a folder beside it).
+        self.snapshotter = match crate::case_snapshots::Snapshotter::open(&dir, &name) {
+            Ok(snapshotter) => Some(snapshotter),
+            Err(e) => {
+                tracing::error!("snapshots cannot be kept for this project: {e}");
+                self.project_banner = Some(ErrorBanner::new(
+                    format!(
+                        "Changes to this project cannot be rolled back or suppressed: its \
+                         snapshot folder could not be opened ({e})."
+                    ),
+                    "Check the project folder is writable, then reopen the project.",
+                    "Dismiss",
+                ));
+                None
+            }
+        };
+        self.snapshot_stats = None;
+        self.clear_pending_state_snapshots();
         self.open_project_dir = Some(dir);
         self.open_project_name = Some(name);
         self.last_autosave = Instant::now();
@@ -2043,6 +2545,9 @@ impl StokesFoamApp {
                 Err(e) => return Err(lock_unreadable_banner(name, &e)),
             }
         }
+        // Epic czhzI0d (TOR-06-1nZkFiD): a roll-back or suppression the last session did not finish
+        // is undone before the project is read.
+        let interrupted = crate::history_actions::recover_interrupted(dir, name)?;
         let (state, saved_at) = match project_store::autosave::load_stamped::<ProjectState>(&path) {
             Ok(found) => found,
             Err(e) => {
@@ -2100,6 +2605,7 @@ impl StokesFoamApp {
             }
         }
         self.apply_state(&state);
+        self.adopt_mesh_basis_if_missing();
         // A loaded state is the starting point for change recording, not an edit.
         self.case_setup.rebaseline_history();
         self.open_project(dir.to_path_buf(), name.to_string());
@@ -2108,6 +2614,9 @@ impl StokesFoamApp {
         // Issue #149: edits the history got but the project never did (a crash between the two).
         self.note_unsaved_history(dir, name, saved_at);
         self.reconcile_history_marker(dir, name);
+        if interrupted {
+            self.show_interrupted_history_action();
+        }
         tracing::info!("project opened");
         Ok(())
     }
@@ -2260,6 +2769,7 @@ impl StokesFoamApp {
             || self.run_monitoring.modal_open()
             || self.history_trust.modal_open()
             || self.history_trust.convergence.modal_open()
+            || self.history_job.is_some()
     }
 
     fn window_title(&self) -> String {
@@ -2301,7 +2811,7 @@ impl StokesFoamApp {
             self.handle_menu_event(&event.id, modal_open);
         }
 
-        apply_reduced_motion(ctx, self.reduced_motion);
+        apply_reduced_motion(ctx, self.reduced_motion || self.general.saved.reduce_motion);
         self.apply_theme(ctx);
 
         // Issue #98: a Mesh/Run refusal stops holding the moment a usable installation is chosen
@@ -2324,12 +2834,14 @@ impl StokesFoamApp {
             ctx.request_repaint();
         }
 
+        if !modal_open && ctx.input(|i| i.key_pressed(egui::Key::K) && i.modifiers.command) {
+            chrome::open_palette(ctx);
+        }
         if !modal_open {
             let (undo, redo, open, export, run, stop, paraview_open) = ctx.input(|i| {
-                let z = i.key_pressed(egui::Key::Z) && i.modifiers.command;
                 (
-                    z && !i.modifiers.shift,
-                    z && i.modifiers.shift,
+                    undo_shortcut_pressed(i),
+                    redo_shortcut_pressed(i),
                     open_project_shortcut_pressed(i),
                     export_report_shortcut_pressed(i),
                     run_shortcut_pressed(i),
@@ -2385,46 +2897,47 @@ impl StokesFoamApp {
         // between the dialog's own controls.
         let modal_open = self.any_modal_open();
         self.geometry.modal_open = modal_open;
-        egui::TopBottomPanel::top("workflow_bar").show(ctx, |ui| {
-            // TOR-01-4yTl4vG: `horizontal_wrapped` lets the workflow tabs and version button
-            // drop to a second line at the 1024px minimum width instead of clipping.
-            crate::widgets::skippable::add_enabled_ui_behind_modal(ui, modal_open, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    // TOR-01-x9cOO3y: the brand mark is chrome, not a document heading — the page
-                    // has exactly one `ui.heading`, rendered in the central panel below.
-                    ui.label(egui::RichText::new("StokesFOAM").strong().size(16.0));
-                    ui.separator();
-                    for (i, tab) in WORKFLOW_TABS.iter().enumerate() {
-                        let selected = self.active_tab == i;
-                        // Keyboard & focus: a disabled tab is drawn as a plain (disabled)
-                        // label, which takes no keyboard focus — egui 0.28 lets a disabled
-                        // focusable widget take Tab focus and then drops it, which would send
-                        // Tab back to the first tab and make every control after it
-                        // unreachable by keyboard.
-                        if !self.tab_enabled(i) {
-                            crate::widgets::skippable::add_disabled_label(ui, *tab);
-                            continue;
-                        }
-                        let tab_response =
-                            crate::widgets::selectable::selectable_label(ui, selected, *tab);
-                        // Issue #183: the discard confirmation removed the button that opened it, so
-                        // focus goes to the nearest control that remains: the open screen's tab.
-                        if selected && std::mem::take(&mut self.focus_active_tab) {
-                            tab_response.request_focus();
-                        }
-                        if tab_response.clicked() {
-                            self.active_tab = i;
-                        }
-                    }
-                    if ui
-                        .button(format!("StokesFOAM v{}", env!("CARGO_PKG_VERSION")))
-                        .clicked()
-                    {
-                        self.show_about = true;
-                    }
-                })
+        let tab_specs = self.workflow_tab_specs();
+        let mut bar_result = None;
+        egui::TopBottomPanel::top("workflow_bar")
+            .frame(chrome::bar_frame(ctx))
+            .show(ctx, |ui| {
+                // TOR-01-4yTl4vG: the bar wraps (and drops the inactive tabs' icons) at the
+                // 1024px minimum width instead of clipping.
+                crate::widgets::skippable::add_enabled_ui_behind_modal(ui, modal_open, |ui| {
+                    // TOR-01-x9cOO3y: the brand mark is chrome, not a document heading — the
+                    // page has exactly one `ui.heading`, rendered in the central panel below.
+                    let version = format!("StokesFOAM v{}", env!("CARGO_PKG_VERSION"));
+                    bar_result = Some(chrome::workflow_bar(
+                        ui,
+                        &tab_specs,
+                        self.active_tab,
+                        &version,
+                    ));
+                });
             });
-        });
+        if let Some(bar) = bar_result {
+            for (i, tab_response) in bar.tabs.iter().enumerate() {
+                let Some(tab_response) = tab_response else {
+                    continue;
+                };
+                // Issue #183: the discard confirmation removed the button that opened it, so
+                // focus goes to the nearest control that remains: the open screen's tab.
+                if self.active_tab == i && std::mem::take(&mut self.focus_active_tab) {
+                    tab_response.request_focus();
+                }
+                if tab_response.clicked() {
+                    self.active_tab = i;
+                }
+            }
+            if bar.version_clicked {
+                self.show_about = true;
+            }
+            if bar.palette_clicked && !modal_open {
+                chrome::open_palette(ctx);
+            }
+        }
+        self.render_status_bar(ctx);
 
         // Issue #149 review: the held project save is shown for as long as it is held, drawn
         // from the flag itself — a later message on the banner slot cannot hide it.
@@ -2493,40 +3006,44 @@ impl StokesFoamApp {
 
         // TOR-08-LkkHBWw and failed saves: banners shown above every tab.
         if self.recovery_banner.is_some() || self.project_banner.is_some() {
-            egui::TopBottomPanel::top("project_banners").show(ctx, |ui| {
-                crate::widgets::skippable::add_enabled_ui_behind_modal(ui, modal_open, |ui| {
-                    if let Some(banner) = self.recovery_banner.clone() {
-                        if ui
-                            .push_id("recovery_banner", |ui| banner.ui(ui))
-                            .inner
-                            .clicked()
-                        {
-                            self.recovery_banner = None;
-                        }
-                    }
-                    if let Some(banner) = self.project_banner.clone() {
-                        let response = ui.push_id("project_banner", |ui| banner.ui(ui)).inner;
-                        // UX Baseline: a cancelled confirmation returns focus to its invoker.
-                        if std::mem::take(&mut self.refocus_project_banner) {
-                            response.request_focus();
-                        }
-                        if response.clicked() {
-                            let clicked = self.project_banner.take();
-                            // Issue #149: the action belongs to the banner it was made for.
-                            if let (Some(clicked), Some((banner, action))) =
-                                (clicked, self.banner_action.take())
+            // A banner is taller than the 20 px egui gives a panel on its first frame (it clips what
+            // overflows), so give it room to paint whole on the frame it appears.
+            egui::TopBottomPanel::top("project_banners")
+                .default_height(160.0)
+                .show(ctx, |ui| {
+                    crate::widgets::skippable::add_enabled_ui_behind_modal(ui, modal_open, |ui| {
+                        if let Some(banner) = self.recovery_banner.clone() {
+                            if ui
+                                .push_id("recovery_banner", |ui| banner.ui(ui))
+                                .inner
+                                .clicked()
                             {
-                                if clicked == banner {
-                                    // Kept so Cancel in the confirmation can put it back.
-                                    self.switch_confirm_banner =
-                                        Some((banner.clone(), action.clone()));
-                                    self.run_banner_action(action);
+                                self.recovery_banner = None;
+                            }
+                        }
+                        if let Some(banner) = self.project_banner.clone() {
+                            let response = ui.push_id("project_banner", |ui| banner.ui(ui)).inner;
+                            // UX Baseline: a cancelled confirmation returns focus to its invoker.
+                            if std::mem::take(&mut self.refocus_project_banner) {
+                                response.request_focus();
+                            }
+                            if response.clicked() {
+                                let clicked = self.project_banner.take();
+                                // Issue #149: the action belongs to the banner it was made for.
+                                if let (Some(clicked), Some((banner, action))) =
+                                    (clicked, self.banner_action.take())
+                                {
+                                    if clicked == banner {
+                                        // Kept so Cancel in the confirmation can put it back.
+                                        self.switch_confirm_banner =
+                                            Some((banner.clone(), action.clone()));
+                                        self.run_banner_action(action);
+                                    }
                                 }
                             }
                         }
-                    }
+                    });
                 });
-            });
         }
 
         self.render_switch_confirm(ctx);
@@ -2568,61 +3085,74 @@ impl StokesFoamApp {
             self.flush_case_history();
         }
         self.with_undo_snapshot(|app| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                // Keyboard & focus: while a modal dialog is open, nothing behind it can take
-                // focus or clicks.
-                crate::widgets::skippable::add_enabled_ui_behind_modal(ui, modal_open, |ui| {
-                    ui.heading(page_heading_for_tab(active_tab));
-                    if active_tab == 0 {
-                        let mut dock_state =
-                            std::mem::replace(&mut app.dock_state, DockState::new(vec![]));
-                        // Issue #123: the separator's grab zone stays inside its gutter (see
-                        // `dock_style`), so a press at a panel's edge goes to the panel.
-                        let dock_style = dock_style(
-                            ui.style().as_ref(),
-                            ui.ctx().pixels_per_point(),
-                            theme::gutter_focus_color(&app.mode.tokens()),
+            egui::CentralPanel::default()
+                .frame(chrome::page_frame(ctx))
+                .show(ctx, |ui| {
+                    // Keyboard & focus: while a modal dialog is open, nothing behind it can take
+                    // focus or clicks.
+                    crate::widgets::skippable::add_enabled_ui_behind_modal(ui, modal_open, |ui| {
+                        // The page header: label tag, the page's one heading, a one-line subtitle.
+                        crate::widgets::kit::page_header(
+                            ui,
+                            &chrome::page_tag(active_tab),
+                            page_heading_for_tab(active_tab),
+                            Some(chrome::page_subtitle(active_tab)),
+                            |_| {},
                         );
-                        DockArea::new(&mut dock_state)
-                            .style(dock_style)
-                            .show_inside(ui, &mut GeometryDockViewer { app });
-                        app.dock_state = dock_state;
-                        return;
-                    }
-                    if active_tab == 5 {
-                        // History & Trust owns its own single vertical scroll area
-                        // (`HistoryTrust::scroll_area`, Epic KbcEj8T); wrapping it in a second
-                        // vertical `ScrollArea` would nest two and break its layout.
-                        app.render_history_trust(ui);
-                        return;
-                    }
-                    // Layout floor: every other tab's body scrolls instead of clipping at the
-                    // 1024x768 minimum window size.
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            if active_tab == 1 {
-                                app.render_mesh_workspace(ui, wgpu_render_state);
-                            } else if active_tab == 2 {
-                                app.render_case_setup_wizard(ui);
-                            } else if active_tab == 3 {
-                                app.render_run_monitoring(ui);
-                            } else if active_tab == 4 {
-                                app.render_post_processing(ui, wgpu_render_state);
-                            } else {
-                                ui.label("This workflow area is built by a later epic.");
-                            }
-                        });
+                        if active_tab == 0 {
+                            let mut dock_state =
+                                std::mem::replace(&mut app.dock_state, DockState::new(vec![]));
+                            // Issue #123: the separator's grab zone stays inside its gutter (see
+                            // `dock_style`), so a press at a panel's edge goes to the panel.
+                            let dock_style = dock_style(
+                                ui.style().as_ref(),
+                                ui.ctx().pixels_per_point(),
+                                theme::gutter_focus_color(&app.mode.tokens()),
+                            );
+                            DockArea::new(&mut dock_state)
+                                .style(dock_style)
+                                .show_inside(ui, &mut GeometryDockViewer { app });
+                            app.dock_state = dock_state;
+                            return;
+                        }
+                        if active_tab == 5 {
+                            // History & Trust owns its own single vertical scroll area
+                            // (`HistoryTrust::scroll_area`, Epic KbcEj8T); wrapping it in a second
+                            // vertical `ScrollArea` would nest two and break its layout.
+                            app.lend_legacy_snapshots();
+                            app.render_history_trust(ui);
+                            app.take_back_legacy_snapshots();
+                            return;
+                        }
+                        // Layout floor: every other tab's body scrolls instead of clipping at the
+                        // 1024x768 minimum window size.
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                if active_tab == 1 {
+                                    app.render_mesh_workspace(ui, wgpu_render_state);
+                                } else if active_tab == 2 {
+                                    app.render_case_setup_wizard(ui);
+                                } else if active_tab == 3 {
+                                    app.render_run_monitoring(ui);
+                                } else if active_tab == 4 {
+                                    app.render_post_processing(ui, wgpu_render_state);
+                                } else {
+                                    ui.label("This workflow area is built by a later epic.");
+                                }
+                            });
+                    });
                 });
-            });
             if active_tab == 1 {
                 let (dir, name) = app.project_dir_and_name();
                 app.mesh.render_override_dialog(ctx, &dir, &name);
             }
             app.run_monitoring.render_delete_confirm(ctx);
             if active_tab == 5 {
+                app.lend_legacy_snapshots();
                 app.history_trust
                     .render_dialogs(ctx, &mut app.case_setup, &app.mesh.case_dir);
+                app.take_back_legacy_snapshots();
             }
             app.sync_project_core_count();
             // Issue #49 review: read after this frame's widgets ran, for the next edit's save.
@@ -2630,6 +3160,7 @@ impl StokesFoamApp {
         });
         self.flush_case_history();
         self.flush_settled_state_history(ctx);
+        self.drive_history_requests(ctx);
         self.track_case_file_writes();
 
         // TOR-08-9pSr1Ek: the recovery prompt is drawn from here, over whichever tab is active.
@@ -2646,15 +3177,22 @@ impl StokesFoamApp {
             egui::Window::new("About StokesFOAM")
                 .collapsible(false)
                 .resizable(false)
+                .fade_in(true)
                 .show(ctx, |ui| {
                     ui.set_max_width(ABOUT_DIALOG_WIDTH);
-                    ui.label(about_dialog_version_text());
+                    // The name wordmark (Instrument Sans) appears only here (brand.md).
+                    let wordmark = crate::theme::font::wordmark(ui.ctx(), "StokesFOAM", 28.0)
+                        .color(ui.visuals().text_color());
+                    ui.label(wordmark);
+                    ui.label(crate::theme::font::mono(about_dialog_version_text()));
                     ui.label(format!("Theme: {}", self.general.saved.theme.label()));
+                    ui.add_space(crate::theme::space::XS);
                     // INT-20 / TOR-01-6mzIe5M: the OpenFOAM licence notice.
                     for line in ABOUT_OPENFOAM_NOTICE {
                         ui.add(egui::Label::new(line).wrap());
                     }
-                    let close = ui.button("Close");
+                    ui.add_space(crate::theme::space::S);
+                    let close = crate::widgets::kit::primary_button(ui, "Close");
                     if first_frame {
                         close.request_focus();
                     }
@@ -2689,6 +3227,19 @@ impl StokesFoamApp {
         // Settings > ParaView and the ParaView jobs.
         self.paraview_frame(ctx);
 
+        // The command palette (Ctrl+K) and the toasts sit above everything but never take focus
+        // from a dialog's own controls.
+        if !modal_open || chrome::palette_open(ctx) {
+            let entries = self.palette_entries();
+            if let Some(command) = chrome::palette(ctx, &entries) {
+                self.run_palette_command(command);
+            }
+        }
+        for (status, text) in chrome::take_queued_toasts() {
+            crate::widgets::kit::toast(ctx, status, text);
+        }
+        crate::widgets::kit::show_toasts(ctx);
+
         // Last, so everything this frame changed (a project opened or recovered, the window
         // moved) is what gets saved.
         self.save_state_if_changed();
@@ -2699,7 +3250,10 @@ impl StokesFoamApp {
 /// as a pure function so the filter configuration is testable without opening a real dialog
 /// (which would block waiting on a human).
 fn geometry_import_filter() -> (&'static str, &'static [&'static str]) {
-    ("Geometry", &["stl", "step", "stp"])
+    // Only formats the importer reads. STEP (`step`, `stp`) is deliberately absent: it is
+    // refused until STEP import exists, which is planned with the OpenCASCADE interop. Add
+    // the extensions back when `geometry::stl::is_supported_extension`'s successor accepts them.
+    ("Geometry", &["stl"])
 }
 
 /// Desktop conventions: the native "Open Project…" dialog's filter.
@@ -2923,42 +3477,14 @@ fn set_interact_radius(
 }
 
 fn apply_reduced_motion(ctx: &egui::Context, reduced_motion: bool) {
-    if reduced_motion {
-        ctx.style_mut(|style| style.animation_time = 0.0);
-    }
+    // The OS setting, the app setting and STOKESFOAM_REDUCE_MOTION are folded together by
+    // `motion::configure`, which also zeroes egui's own animation time.
+    crate::motion::configure(ctx, reduced_motion);
 }
 
-/// TOR-01-xluKxx4: honors the Windows "client area animation" setting. Non-Windows hosts (CI
-/// build matrix, developer machines) default to motion enabled.
+/// TOR-01-xluKxx4: honors the Windows "client area animation" setting (`motion::system_reduced`).
 fn detect_reduced_motion() -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::raw::c_void;
-        const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042;
-        let mut enabled: i32 = 1;
-        let ok = unsafe {
-            windows_sys_user32_system_parameters_info(
-                SPI_GETCLIENTAREAANIMATION,
-                0,
-                &mut enabled as *mut i32 as *mut c_void,
-                0,
-            )
-        };
-        ok && enabled == 0
-    }
-    #[cfg(not(windows))]
-    false
-}
-
-#[cfg(windows)]
-extern "system" {
-    #[link_name = "SystemParametersInfoW"]
-    fn windows_sys_user32_system_parameters_info(
-        ui_action: u32,
-        ui_param: u32,
-        pv_param: *mut std::os::raw::c_void,
-        f_win_ini: u32,
-    ) -> bool;
+    crate::motion::system_reduced()
 }
 
 impl eframe::App for StokesFoamApp {
@@ -2986,6 +3512,10 @@ impl eframe::App for StokesFoamApp {
     /// every queued save (project and app state) is finished first, then the lock file is
     /// removed: exactly what lets the *next* launch tell a clean exit apart from an unclean one.
     fn on_exit(&mut self, _gl: Option<&glow::Context>) {
+        // Epic czhzI0d: a roll-back or suppression under way is let finish (all or nothing).
+        if let Some(job) = self.history_job.take() {
+            let _ = job.handle.join();
+        }
         self.flush_state_history();
         // Issue #149: a history that still cannot be written never costs the project's edits:
         // the project is saved as it is, and a marker names what its history is missing.
@@ -3005,6 +3535,9 @@ impl eframe::App for StokesFoamApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // Fonts and type/spacing styles (idempotent; the first call requests one repaint so the
+        // bundled fonts are live on the next frame).
+        crate::theme::install_style(ctx);
         self.attach_native_menu_if_needed(ctx, frame);
         self.note_system_theme(frame.info().system_theme);
         let wgpu_render_state = frame.wgpu_render_state().cloned();
@@ -3094,6 +3627,129 @@ fn lock_unreadable_banner(name: &str, error: &std::io::Error) -> ErrorBanner {
 }
 
 impl StokesFoamApp {
+    /// The workflow bar's tabs: label, icon, the gate state of each.
+    fn workflow_tab_specs(&self) -> Vec<chrome::TabSpec> {
+        use crate::icons::Icon;
+        const ICONS: [Icon; 6] = [
+            Icon::Geometry,
+            Icon::Mesh,
+            Icon::CaseSetup,
+            Icon::Run,
+            Icon::PostProcessing,
+            Icon::History,
+        ];
+        const LOCKED: [&str; 6] = [
+            "",
+            "",
+            "Locked until the mesh passes its checks on the Mesh screen.",
+            "Locked until Case Setup is complete.",
+            "",
+            "",
+        ];
+        (0..WORKFLOW_TABS.len())
+            .map(|i| chrome::TabSpec {
+                label: WORKFLOW_TABS[i],
+                icon: ICONS[i],
+                locked: !self.tab_enabled(i),
+                locked_hint: LOCKED[i],
+                busy: i == 3 && self.run_monitoring.is_running(),
+            })
+            .collect()
+    }
+
+    fn render_status_bar(&self, ctx: &egui::Context) {
+        chrome::status_bar(
+            ctx,
+            &chrome::StatusInfo {
+                project: self.open_project_name.clone(),
+                openfoam_ready: self.openfoam.usable().is_ok(),
+                run_active: self.run_monitoring.is_running(),
+                history_held: self.history_hold,
+            },
+        );
+    }
+
+    fn palette_entries(&self) -> Vec<chrome::Entry> {
+        use crate::icons::Icon;
+        use chrome::{Command, Entry};
+        let mut entries: Vec<Entry> = (0..WORKFLOW_TABS.len())
+            .map(|i| Entry {
+                command: Command::GoTab(i),
+                label: format!("Go to {}", WORKFLOW_TABS[i]),
+                shortcut: "",
+                icon: self.workflow_tab_specs()[i].icon,
+                enabled: self.tab_enabled(i),
+            })
+            .collect();
+        let mut add = |command, label: &str, shortcut, icon, enabled| {
+            entries.push(Entry {
+                command,
+                label: label.to_string(),
+                shortcut,
+                icon,
+                enabled,
+            })
+        };
+        add(
+            Command::OpenProject,
+            OPEN_PROJECT_MENU_TEXT,
+            "Ctrl+O",
+            Icon::Folder,
+            true,
+        );
+        add(
+            Command::ExportReport,
+            EXPORT_REPORT_MENU_TEXT,
+            "Ctrl+E",
+            Icon::Export,
+            true,
+        );
+        add(Command::Run, RUN_MENU_TEXT, "F5", Icon::Play, true);
+        add(
+            Command::Stop,
+            STOP_MENU_TEXT,
+            "Shift+F5",
+            Icon::Stop,
+            self.run_monitoring.is_running(),
+        );
+        add(Command::Undo, "Undo", "Ctrl+Z", Icon::Undo, true);
+        add(Command::Redo, "Redo", "Ctrl+Shift+Z", Icon::Redo, true);
+        add(
+            Command::Settings,
+            SETTINGS_MENU_TEXT,
+            "",
+            Icon::Settings,
+            true,
+        );
+        add(
+            Command::ResetLayout,
+            RESET_LAYOUT_MENU_TEXT,
+            "",
+            Icon::Geometry,
+            true,
+        );
+        add(Command::About, "About StokesFOAM", "", Icon::Info, true);
+        entries
+    }
+
+    /// Runs a palette choice through the same methods the menu and the shortcuts use.
+    fn run_palette_command(&mut self, command: chrome::Command) {
+        use chrome::Command;
+        match command {
+            Command::GoTab(i) if self.tab_enabled(i) => self.active_tab = i,
+            Command::GoTab(_) => {}
+            Command::OpenProject => self.open_existing_project(),
+            Command::ExportReport => self.export_report_command(),
+            Command::Settings => self.openfoam.open_screen(None),
+            Command::Run => self.run_command(),
+            Command::Stop => self.stop_command(),
+            Command::Undo => self.do_undo(),
+            Command::Redo => self.do_redo(),
+            Command::ResetLayout => self.dock_state = default_dock_layout(),
+            Command::About => self.show_about = true,
+        }
+    }
+
     fn open_import_dialog(&mut self) {
         let (name, extensions) = geometry_import_filter();
         if let Some(path) = rfd::FileDialog::new()
@@ -3173,6 +3829,8 @@ impl StokesFoamApp {
         }
         self.paraview_bar(ui, paraview::Origin::Mesh);
         self.mesh.length_unit = self.geometry.length_units().map(Into::into);
+        // Epic czhzI0d (TOR-06-7j3FtMm): the out-of-date-mesh text.
+        crate::widgets::out_of_date_notice::show(ui, self.mesh.out_of_date.as_ref());
         if let Some(mesh) = &self.geometry.imported_mesh {
             self.mesh.resolution.sync_cached(
                 mesh,
@@ -3234,6 +3892,9 @@ impl StokesFoamApp {
     fn render_run_monitoring(&mut self, ui: &mut egui::Ui) {
         let mut history_action = None;
         self.paraview_bar(ui, paraview::Origin::Run);
+        // Epic czhzI0d (TOR-06-7j3FtMm / TOR-06-CGM1u0g): the out-of-date-mesh text.
+        self.drop_stale_out_of_date_refusal();
+        crate::widgets::out_of_date_notice::show(ui, self.mesh.out_of_date.as_ref());
         // Issue #101 review: the way back from an unconfirmed process comes from the marker on
         // disk, so it is offered in every state and after a restart.
         if crate::widgets::unconfirmed_banner::show(ui, &self.mesh.case_dir) {
@@ -3282,7 +3943,11 @@ impl StokesFoamApp {
                     // An "Open Settings" refusal action opens S-07 instead (TOR-04-WPrADCJ).
                     if banner.ui(ui).clicked() && !banner.opens_settings() {
                         self.run_monitoring.error = None;
-                        self.start_solver_run();
+                        if banner.action_label == currency::GO_TO_MESH_LABEL {
+                            self.leave_refused_run_for_mesh_workspace();
+                        } else {
+                            self.start_solver_run();
+                        }
                     }
                 }
                 // The settings a failed start may name as the fix (e.g. the core count).
@@ -3378,6 +4043,8 @@ impl StokesFoamApp {
     /// suppression/restoration applies its rebuilt values to the live Case Setup (and so to
     /// the project file and the case written next).
     fn render_history_trust(&mut self, ui: &mut egui::Ui) {
+        // Epic czhzI0d (TOR-06-7j3FtMm): the credibility record follows the out-of-date mark.
+        self.sync_out_of_date_flags();
         if !self.history_trust_opened {
             let (dir, name) = self.project_dir_and_name();
             self.history_trust.open(&dir, &name);
@@ -3450,6 +4117,10 @@ impl StokesFoamApp {
             .sync(&case_dir, &case_name, signal, entered, now);
         self.post_processing.poll();
         self.paraview_bar(ui, paraview::Origin::Post);
+        // Epic czhzI0d (TOR-06-7j3FtMm): the out-of-date-results text, and the flag on a credibility
+        // record already attached to the report.
+        self.sync_out_of_date_flags();
+        crate::widgets::out_of_date_notice::show(ui, self.mesh.out_of_date.as_ref());
 
         match self.post_processing.state {
             PostProcessingScreenState::Empty => {
@@ -3512,7 +4183,9 @@ impl StokesFoamApp {
         let default_name = format!("{}-report.txt", self.post_processing.case_name);
         if let Some(path) = (self.report_save_dialog)(&default_name) {
             // The outcome (success line or failure banner) is kept on the screen itself.
-            let _ = self.post_processing.export_report_to(&path);
+            if self.post_processing.export_report_to(&path).is_ok() {
+                chrome::queue_toast(crate::theme::Status::Ok, "Report exported");
+            }
         }
     }
 
@@ -3521,6 +4194,12 @@ impl StokesFoamApp {
     /// own Run History file. Also how Retry and Resume run the case again: a stopped case's
     /// `controlDict` already says `startFrom latestTime;`.
     fn start_solver_run(&mut self) {
+        // TOR-06-CGM1u0g: no solver starts on a mesh a suppression or roll-back made out of
+        // date; the message names the change and says to mesh again.
+        if let Some(banner) = self.out_of_date_refusal() {
+            self.run_monitoring.show_refusal(banner);
+            return;
+        }
         // The Catalyst include, if turned on, is in controlDict when the solver reads it.
         self.paraview_before_run();
         // Issue #101 review: every entry (Run, Resume, Re-run, F5) refuses while the case has an
@@ -3570,6 +4249,15 @@ impl StokesFoamApp {
         if let Err(banner) = result {
             self.run_monitoring.show_history_problem(banner);
         }
+    }
+
+    // ---- Epic czhzI0d: mesh currency (TOR-06-7j3FtMm / TOR-06-EA4pCRv) -----------------------
+    /// Marks the mesh out of date, naming change `change_id`, or clears the mark when a state
+    /// comparison finds the case equal to the state the mesh was built from, without saying how
+    /// the case changed. The history actions call `note_case_changed` with the wording.
+    #[cfg(test)]
+    pub(crate) fn note_case_changed_by_history(&mut self, change_id: u64, description: String) {
+        self.note_case_changed(change_id, description, None);
     }
 
     /// Writes the case and starts a mesh run against the real WSL2 bridge, from the current
@@ -3630,6 +4318,8 @@ impl StokesFoamApp {
         if case_rewritten {
             self.case_setup.solved = false;
         }
+        // Epic czhzI0d: the case this run meshes is the mesh's basis if the run succeeds.
+        self.record_pending_mesh_basis();
         // Issue #83 review: Mesh was refused for an invalid S-01 domain or refinement-box
         // value. Go to the Geometry Workspace with that field focused, where its message is
         // shown next to it. The S-02 banner stays for when the user comes back.
@@ -4016,6 +4706,14 @@ impl StokesFoamApp {
                 self.clear_stale_lock_or_report(&project_path, &name);
             }
             RecoverChoice::Recovered => {
+                // Epic czhzI0d: an unfinished roll-back or suppression is undone first.
+                let interrupted = match crate::history_actions::recover_interrupted(&dir, &name) {
+                    Ok(interrupted) => interrupted,
+                    Err(banner) => {
+                        self.recovery_banner = Some(banner);
+                        return;
+                    }
+                };
                 let outcome =
                     project_store::autosave::recover::<ProjectState>(&dir, &name, &project_path);
                 let recovered_at = outcome.recovered_at_unix_ns;
@@ -4035,6 +4733,7 @@ impl StokesFoamApp {
                 match recovered {
                     Some(state) => {
                         tracing::info!("project recovered");
+                        chrome::queue_toast(crate::theme::Status::Ok, "Project recovered");
                         self.apply_state(&state);
                         self.case_setup.rebaseline_history();
                         // Issue #149: edits the history got but the recovered copy never did.
@@ -4059,6 +4758,9 @@ impl StokesFoamApp {
                             self.open_project_name.clone(),
                         ) {
                             self.reconcile_history_marker(&dir, &name);
+                        }
+                        if interrupted {
+                            self.show_interrupted_history_action();
                         }
                     }
                     None => {
@@ -4103,6 +4805,10 @@ impl StokesFoamApp {
         } else if *id == self.native_menu.settings_id && !modal_open {
             // TOR-04-tELvvgt: File > Settings… opens Settings > OpenFOAM (S-07).
             self.openfoam.open_screen(None);
+        } else if *id == self.native_menu.undo_id && !modal_open {
+            self.do_undo();
+        } else if *id == self.native_menu.redo_id && !modal_open {
+            self.do_redo();
         } else if *id == self.native_menu.run_id && !modal_open {
             self.run_command();
         } else if *id == self.native_menu.stop_id && !modal_open {
@@ -4208,10 +4914,13 @@ pub fn run(app_data: Option<std::path::PathBuf>) {
     );
 }
 
+mod currency;
 mod paraview;
 
 #[cfg(test)]
 mod tests;
+
+mod chrome;
 
 /// The schema guard (`project_state::schema_guard_tests`) reads the populated app state from here.
 #[cfg(test)]

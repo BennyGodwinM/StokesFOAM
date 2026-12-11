@@ -150,7 +150,11 @@ pub struct PreviewTransform {
 
 impl PreviewTransform {
     pub fn fit(mesh: &TriangleMesh, rect: egui::Rect) -> Self {
-        let bbox = mesh.bounding_box();
+        Self::fit_bbox(&mesh.bounding_box(), rect)
+    }
+
+    /// `fit` for a caller that already has the mesh's bounding box (the workspace caches it).
+    pub fn fit_bbox(bbox: &geometry::mesh::BoundingBox, rect: egui::Rect) -> Self {
         let du = bbox.extent(0).max(f32::EPSILON);
         let dv = bbox.extent(1).max(f32::EPSILON);
         let scale = (rect.width() / du).min(rect.height() / dv);
@@ -194,6 +198,9 @@ pub enum RecoverChoice {
     Recovered,
     Discarded,
 }
+
+/// `(mesh_revision, vertices pointer, vertex count, bounding box)`.
+pub type BoundsCacheEntry = (u64, usize, usize, geometry::mesh::BoundingBox);
 
 pub struct GeometryWorkspace {
     pub state: ScreenState,
@@ -313,6 +320,8 @@ pub struct GeometryWorkspace {
     pub recover_button_ids: Option<(egui::Id, egui::Id)>,
     /// `shared_mesh`'s cache: the mesh revision it was copied at, and the copy.
     pub shared_mesh_cache: std::cell::RefCell<Option<(u64, Arc<TriangleMesh>)>>,
+    /// `mesh_bounds`' cache: the mesh revision (and buffer identity) the box was computed for.
+    pub bounds_cache: std::cell::Cell<Option<BoundsCacheEntry>>,
 }
 
 impl Default for GeometryWorkspace {
@@ -373,6 +382,7 @@ impl Default for GeometryWorkspace {
             recover_focus: ModalFocus::default(),
             recover_button_ids: None,
             shared_mesh_cache: std::cell::RefCell::new(None),
+            bounds_cache: std::cell::Cell::new(None),
         }
     }
 }
@@ -473,9 +483,10 @@ impl GeometryWorkspace {
     }
 
     /// TOR-01-fYqRRO5: the error shown for a file whose extension the importer cannot read.
-    /// The dialog filter (TOR-01-3pa5mhK) still offers STEP so a user can pick one, but the
-    /// message must not suggest it as a working alternative — STEP parsing isn't implemented
-    /// until Phase 8a, so naming it here would just re-mislead the user into trying it again.
+    /// The dialog filter (TOR-01-3pa5mhK, #200) offers only STL, but a file can still arrive by
+    /// other routes (headless, drag-and-drop). The message names the one supported format and
+    /// must not suggest STEP as a working alternative — STEP import comes with the OpenCASCADE
+    /// interop.
     pub fn unsupported_format_error() -> ErrorBanner {
         ErrorBanner::new(
             "Could not import this file: unsupported format.",
@@ -873,12 +884,32 @@ impl GeometryWorkspace {
         self.selected_faces.clear();
     }
 
+    /// `mesh`'s bounding box, computed once per mesh revision: the screen asks for it several
+    /// times every frame (preview fit, domain dimensions, chord, refinement-box drag speed) and
+    /// each scan reads every vertex.
+    fn mesh_bounds(&self, mesh: &TriangleMesh) -> geometry::mesh::BoundingBox {
+        let identity = (
+            self.mesh_revision,
+            mesh.vertices.as_ptr() as usize,
+            mesh.vertices.len(),
+        );
+        if let Some((revision, ptr, len, bbox)) = self.bounds_cache.get() {
+            if (revision, ptr, len) == identity {
+                return bbox;
+            }
+        }
+        let bbox = mesh.bounding_box();
+        self.bounds_cache
+            .set(Some((identity.0, identity.1, identity.2, bbox)));
+        bbox
+    }
+
     /// TOR-01-Mni3Uff: the domain box's chord multiples applied to the imported mesh's
     /// bounding-box X-extent, in the geometry's own length units. `None` before any geometry
     /// is imported.
     pub fn domain_dimensions(&self) -> Option<(f64, f64)> {
         let mesh = self.imported_mesh.as_ref()?;
-        let chord = mesh.bounding_box().extent(0) as f64;
+        let chord = self.mesh_bounds(mesh).extent(0) as f64;
         Some(self.domain.dimensions(chord))
     }
 
@@ -888,7 +919,7 @@ impl GeometryWorkspace {
     pub fn chord_meters(&self) -> Option<f64> {
         let units = self.length_units()?;
         let mesh = self.imported_mesh.as_ref()?;
-        let chord = units.to_meters(mesh.bounding_box().extent(0) as f64);
+        let chord = units.to_meters(self.mesh_bounds(mesh).extent(0) as f64);
         (chord.is_finite() && chord > 0.0).then_some(chord)
     }
 
@@ -1048,7 +1079,7 @@ impl GeometryWorkspace {
         let speed = self
             .imported_mesh
             .as_ref()
-            .map(|m| (m.bounding_box().extent(0) as f64 * 0.01).max(1e-6))
+            .map(|m| (self.mesh_bounds(m).extent(0) as f64 * 0.01).max(1e-6))
             .unwrap_or(0.01);
         let error = ui.visuals().error_fg_color;
         let warn = ui.visuals().warn_fg_color;
@@ -1573,8 +1604,10 @@ impl GeometryWorkspace {
             .map(|m| m.triangles.len())
             .unwrap_or(0);
         let row_height = ui.spacing().interact_size.y;
+        // Whole rows only (five of them), so the list's bottom edge never cuts a row in half.
+        let row_pitch = row_height + ui.spacing().item_spacing.y;
         egui::ScrollArea::vertical()
-            .max_height(140.0)
+            .max_height(row_pitch * 5.0)
             .id_source("geometry_face_list")
             .show_rows(ui, row_height, triangle_count, |ui, rows| {
                 for face in rows.map(|r| r as u32) {
@@ -1719,18 +1752,26 @@ impl GeometryWorkspace {
         };
         let size = egui::vec2(ui.available_width().clamp(200.0, 480.0), 220.0);
         let (response, painter) = ui.allocate_painter(size, egui::Sense::click_and_drag());
-        let transform = PreviewTransform::fit(mesh, response.rect.shrink(8.0));
+        let transform =
+            PreviewTransform::fit_bbox(&self.mesh_bounds(mesh), response.rect.shrink(8.0));
         let stroke =
             egui::Stroke::new(1.0_f32, ui.visuals().widgets.noninteractive.fg_stroke.color);
         let selected_color = ui.visuals().selection.bg_fill;
 
         if mesh.triangles.len() <= PREVIEW_EDGE_LIMIT {
+            // One O(T + S) pass instead of an O(S) `contains` per triangle every frame.
+            let mut is_selected = vec![false; mesh.triangles.len()];
+            for &face in &self.selected_faces {
+                if let Some(slot) = is_selected.get_mut(face as usize) {
+                    *slot = true;
+                }
+            }
             for (i, tri) in mesh.triangles.iter().enumerate() {
                 let pts: Vec<egui::Pos2> = tri
                     .iter()
                     .map(|&v| transform.to_screen(mesh.vertices[v as usize]))
                     .collect();
-                let s = if self.selected_faces.contains(&(i as u32)) {
+                let s = if is_selected[i] {
                     egui::Stroke::new(2.0_f32, selected_color)
                 } else {
                     stroke
@@ -1958,29 +1999,29 @@ endfacet
 facet normal -1 0 0
 outer loop
 vertex 0 0 0
-vertex 0 1 1
 vertex 0 1 0
+vertex 0 1 1
 endloop
 endfacet
 facet normal -1 0 0
 outer loop
 vertex 0 0 0
-vertex 0 0 1
 vertex 0 1 1
+vertex 0 0 1
 endloop
 endfacet
 facet normal 1 0 0
 outer loop
 vertex 1 0 0
+vertex 1 1 1
 vertex 1 1 0
-vertex 1 1 1
 endloop
 endfacet
 facet normal 1 0 0
 outer loop
 vertex 1 0 0
-vertex 1 1 1
 vertex 1 0 1
+vertex 1 1 1
 endloop
 endfacet
 endsolid cube
@@ -2091,8 +2132,10 @@ endsolid cube
         let _ = std::fs::remove_file(&path);
     }
 
-    /// TOR-01-aTvQGp0 / TOR-01-Qok6h54: the real import-then-repair path finds the known hole
-    /// and closes it with a small volume change.
+    /// TOR-01-aTvQGp0 / TOR-01-Qok6h54: the real import-then-repair path finds the known hole,
+    /// closes it, and reports the volume change. The cube is missing one of its 12 triangles, so
+    /// the open surface encloses less than the closed one; after repair it must enclose the unit
+    /// cube exactly, and the reported change must be the real, finite difference.
     #[test]
     fn test_repair_after_real_import_closes_hole() {
         let path = write_temp_stl(ASCII_CUBE_WITH_HOLE, "stl");
@@ -2107,7 +2150,15 @@ endsolid cube
         assert_eq!(report.loops_fixed, 1);
         assert_eq!(report.remaining_open_loops, 0);
         assert_eq!(screen.watertight_loop_count, 0);
-        assert!(report.volume_change_percent() < 1.0);
+        assert!(
+            (report.volume_after - 1.0).abs() < 1e-9,
+            "the repaired cube should enclose 1.0, got {}",
+            report.volume_after
+        );
+        let change = report.volume_change_percent();
+        let expected =
+            ((report.volume_after - report.volume_before) / report.volume_before).abs() * 100.0;
+        assert!(change.is_finite() && (change - expected).abs() < 1e-9);
 
         let _ = std::fs::remove_file(&path);
     }

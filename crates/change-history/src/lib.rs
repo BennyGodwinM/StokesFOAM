@@ -436,8 +436,19 @@ pub fn append_entries(
     Ok(())
 }
 
+/// Epic czhzI0d: how many entries the history file of `project_name` holds (a missing file holds
+/// none) — the number the next appended entry follows, which is also the number of its snapshot.
+/// Counts lines without parsing them.
+pub fn history_line_count(project_dir: &Path, project_name: &str) -> io::Result<usize> {
+    match std::fs::read_to_string(history_path(project_dir, project_name)) {
+        Ok(text) => Ok(text.lines().filter(|l| !l.trim().is_empty()).count()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(e),
+    }
+}
+
 mod rollback;
-pub use rollback::{RollbackOutcome, Suppressibility};
+pub use rollback::{ordinals_text, RollbackOutcome, Suppressibility};
 
 pub fn history_path(project_dir: &Path, project_name: &str) -> std::path::PathBuf {
     project_dir.join(format!("{project_name}.history.jsonl"))
