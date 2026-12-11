@@ -108,6 +108,7 @@ fn test_restores_size_position_clamped() {
         layout: None,
         general: GeneralSettings::default(),
         unrecorded_history: Vec::new(),
+        workspace: Default::default(),
     };
     let json = serde_json::to_string(&original).expect("serialize");
     let restored: PersistedState = serde_json::from_str(&json).expect("deserialize");
@@ -8653,7 +8654,39 @@ fn test_issue_53_view_reset_layout_restores_the_panels() {
             .as_submenu()
             .cloned()
             .expect("the third menu is View");
-        assert_eq!(native_menu_strings(&view), vec![RESET_LAYOUT_MENU_TEXT]);
+        let labels = native_menu_strings(&view);
+        // BAS-15 / UIX-26: full screen, zoom, workspaces, layouts, tools, then Reset Layout.
+        let names: Vec<&str> = labels
+            .iter()
+            .map(|l| l.split('\t').next().unwrap_or(""))
+            .filter(|l| !l.is_empty())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                FULL_SCREEN_MENU_TEXT,
+                ZOOM_IN_MENU_TEXT,
+                ZOOM_OUT_MENU_TEXT,
+                ZOOM_RESET_MENU_TEXT,
+                WORKSPACE_MENU_TEXT,
+                LAYOUTS_MENU_TEXT,
+                TOOLS_MENU_TEXT,
+                DOCK_ALL_MENU_TEXT,
+                RESET_LAYOUT_MENU_TEXT,
+            ]
+        );
+        for shown_with_accelerator in [
+            FULL_SCREEN_MENU_TEXT,
+            ZOOM_IN_MENU_TEXT,
+            ZOOM_RESET_MENU_TEXT,
+        ] {
+            assert!(
+                labels
+                    .iter()
+                    .any(|l| l.starts_with(&format!("{shown_with_accelerator}\t"))),
+                "{shown_with_accelerator} shows its shortcut: {labels:?}"
+            );
+        }
     }
     drop(native);
     drop(menu_lock);
@@ -12988,8 +13021,43 @@ pub(crate) fn populated_persisted_state_json() -> serde_json::Value {
             total_edits: 7,
             earlier_session: true,
         }],
+        workspace: populated_workspace_state(),
     };
     serde_json::to_value(&state).unwrap()
+}
+
+/// A fully populated workspace (stage docks, a detached window with its placement, a hidden
+/// panel, zoom, full screen, a named layout) for the schema guard.
+fn populated_workspace_state() -> crate::workspace::WorkspaceState {
+    use crate::workspace::{DetachedWindow, LayoutSnapshot, NamedLayout, WindowPlacementPx};
+    let opaque = || Some(serde_json::json!("an opaque egui_dock value"));
+    let detached = DetachedWindow {
+        tool: "Residuals".to_string(),
+        placement: Some(WindowPlacementPx {
+            outer_pos: [2100, 140],
+            inner_size: [800, 600],
+            scale: 1.5,
+            maximized: true,
+        }),
+        always_on_top: true,
+        origin_stage: 3,
+    };
+    crate::workspace::WorkspaceState {
+        stages: vec![opaque(), None, opaque(), None, None],
+        detached: vec![detached.clone()],
+        hidden: vec!["Model Tree".to_string()],
+        ui_zoom: 1.25,
+        fullscreen: true,
+        named_layouts: vec![NamedLayout {
+            name: "Monitoring".to_string(),
+            layout: LayoutSnapshot {
+                geometry: opaque(),
+                stages: vec![opaque()],
+                detached: vec![detached],
+                hidden: vec!["Log".to_string()],
+            },
+        }],
+    }
 }
 
 /// One frame with `modifiers` held, as a person holds Shift or Ctrl while pressing a key.
@@ -13728,3 +13796,5 @@ fn test_issue_183_focus_lands_on_the_open_tab_after_a_confirmed_discard() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+mod workspace_tests;
