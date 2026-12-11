@@ -186,6 +186,26 @@ pub fn compute_gci(input: &GciInput, safety_factor: f64) -> Result<GciResult, Gc
     let e_a32 = ((phi2 - phi3) / phi2).abs();
     let gci_32 = safety_factor * e_a32 / (r32p - 1.0);
     let asymptotic_ratio = gci_32 / (r21p * gci_fine21);
+    // An extrapolated value of zero (possible for Cl or Cm near zero) makes the extrapolated
+    // relative error infinite — or, after rounding, a meaningless ~1e15. JSON has no infinity,
+    // so an infinite result would be saved as `null` and make the whole study file unreadable:
+    // refuse both here, by name.
+    let phi_ext_is_zero = phi_ext.abs() <= 64.0 * f64::EPSILON * phi1.abs().max(phi2.abs());
+    if phi_ext_is_zero
+        || ![
+            phi_ext,
+            e_a21,
+            e_ext21,
+            gci_fine21,
+            e_a32,
+            gci_32,
+            asymptotic_ratio,
+        ]
+        .iter()
+        .all(|v| v.is_finite())
+    {
+        return Err(GciError::NonFiniteValue);
+    }
 
     Ok(GciResult {
         r21,
@@ -255,6 +275,22 @@ mod tests {
         assert!((r.phi_ext - 1.0).abs() < 1e-9, "phi_ext = {}", r.phi_ext);
         // An exact power law is in the asymptotic range by construction: the ratio is φ1/φ2.
         assert!((r.asymptotic_ratio - input.values[0] / input.values[1]).abs() < 1e-9);
+    }
+
+    /// An extrapolated value of zero (here phi_ext = (2*1 - 2)/(2 - 1)) gives an infinite (or,
+    /// after rounding, ~1e15) relative error; that is a named error, not a result holding `inf`
+    /// (which would be saved as `null` and break the study file).
+    #[test]
+    fn test_infinite_relative_error_is_named_error() {
+        let input = GciInput {
+            cell_counts: [8_000, 1_000, 125],
+            values: [1.0, 2.0, 4.0],
+            dimension: 3,
+        };
+        assert_eq!(
+            compute_gci(&input, SAFETY_FACTOR_THREE_GRID),
+            Err(GciError::NonFiniteValue)
+        );
     }
 
     #[test]
