@@ -73,11 +73,11 @@ pub(super) static ALL: &[Shot] = &[
         crops: &[
             Crop {
                 name: "s02-mesh-crop-quality-table",
-                rect: [0.0, 335.0, 600.0, 250.0],
+                rect: [0.0, 130.0, 900.0, 80.0],
             },
             Crop {
                 name: "s02-mesh-crop-viewport",
-                rect: [560.0, 100.0, 480.0, 240.0],
+                rect: [560.0, 260.0, 480.0, 240.0],
             },
         ],
     },
@@ -458,7 +458,8 @@ fn s02_loading(st: &mut Stage) -> Result<Outcome, String> {
 
 fn s02_populated(st: &mut Stage) -> Result<Outcome, String> {
     st.meshed(MeshKind::Passing)?;
-    st.settle(&["Layer Coverage"])?;
+    // The top of the Populated screen: the summary strip with Re-mesh.
+    st.settle(&["Re-mesh"])?;
     Ok(Outcome::Ready)
 }
 
