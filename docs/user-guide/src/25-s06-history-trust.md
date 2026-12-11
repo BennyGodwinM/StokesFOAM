@@ -170,7 +170,7 @@ The mark clears after a new mesh run, or when the mesh inputs again match those 
 
 ### While a job runs
 
-While a mesh run or the solver runs, a notice at the top reads `Suppressing and rolling back are unavailable while a job runs` and `<job> is running. Stop it on Run & Monitoring (S-04) — or wait for it to finish — then try again.` **Suppress this change**, **Restore this change**, **Roll back to here** and **Undo rollback** are disabled. The tab is **Run & Monitor**.
+While a mesh run or the solver runs, a notice at the top reads `Suppressing and rolling back are unavailable while a job runs` and `<job> is running. Stop it on Run & Monitor (S-04) — or wait for it to finish — then try again.` **Suppress this change**, **Restore this change**, **Roll back to here** and **Undo rollback** are disabled.
 
 ::: warning
 A suppression or roll-back rewrites the case. Results of runs already made do not change, and they no longer match the case. Run again afterwards.

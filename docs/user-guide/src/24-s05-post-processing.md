@@ -91,19 +91,19 @@ Without a cut plane, **Pick at Plane Centre** says to add one first.
 
 ### The 3D viewer on this screen
 
-The view is the 3D viewer of Chapter 4, with its toolbar and menus. The field chosen in **Colour by** appears in the viewer's **Colour** menu as **Result colours**. Choose **Solid colour** or **By patch** there to see the plain surface; choose **Result colours** to return. The viewer's legend, scale bar, view cube and axis triad are under **Display**.
+The view is the 3D viewer of Chapter 4, with its toolbar and menus. The fields load in the background with the results and are listed by name in the viewer's **Colour** menu (`p [Pa]`, `|U| [m/s]` and so on; a vector field is shown as its magnitude). The field chosen there and the one in **Colour by** are the same: changing either changes the other. The default colour map is Viridis; the **Colour** menu also sets the **Map**, **Auto range** or your own **Min** and **Max**, **Log scale** and **Bands**. With your own range, the legend under the view reads `Colour: <field> from <min> (low) to <max> (high) <unit> (range set in the view)`, adding `log scale` or `<N> bands` when set. Choose **Solid colour** or **By patch** to see the plain surface. The viewer's own colour legend, scale bar, view cube and axis triad are under **Display**.
 
-The viewer's **Slice** button and **Tools > CLIP** cut the drawing only. They do not move the cut plane of **Add Cut Plane**, and a click reads values on the cut plane, not on the viewer's slice.
+The viewer's **Slice** cuts through the mesh's cells, coloured by the chosen field, once the volume mesh has loaded (a moment after the fields). **Slice** and **Tools > CLIP** change the drawing only. They do not move the cut plane of **Add Cut Plane**, and a click reads values on the cut plane, not on the viewer's slice.
 
 Enter or Space on the focused viewer picks at the centre of the view; on this screen that reads the value at the centre of the cut plane, as **Pick at Plane Centre** does.
 
 ### Procedure: save a picture of the view
 
 1. Set up the view: field, orientation, zoom.
-2. Click **Image…** in the viewer's toolbar.
+2. Click **Image…** in the viewer's toolbar. Choose the **Scale** (1×, 2× or 4×) and, if wanted, **Transparent background**, then click **Save PNG…**.
 3. In the dialog **Export view image**, choose a folder and a name (default `view.png`) and click **Save**.
 
-**Expected result.** The viewer's status reads `Saved <name>`. The PNG is twice the on-screen size of the view, with an opaque background (@sec:tour-viewer-image). For publication pictures with a chosen size, use **Render images** in ParaView (Chapter 29).
+**Expected result.** The viewer's status reads `Saved <name>`. The PNG has the scale and background chosen in the popover (@sec:tour-viewer-image). For publication pictures with other sizes, use **Render images** in ParaView (Chapter 29).
 
 ## Derived fields
 

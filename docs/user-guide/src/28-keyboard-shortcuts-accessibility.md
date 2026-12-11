@@ -15,7 +15,7 @@ This chapter lists every shortcut that the program handles, how dialogs treat th
 | Undo | Ctrl+Z | Edit > Undo |
 | Redo | Ctrl+Y or Ctrl+Shift+Z | Edit > Redo |
 | Open the command palette | Ctrl+K | |
-| Open or close help for this screen | F1 | |
+| Open or close help for this screen | F1 | Help > Help Topics (opens only) |
 | Full screen on or off | F11 | View > Full Screen |
 | Zoom the interface in | Ctrl+= (or Ctrl++) | View > Zoom In |
 | Zoom the interface out | Ctrl+- | View > Zoom Out |
@@ -31,7 +31,7 @@ This chapter lists every shortcut that the program handles, how dialogs treat th
 
 While a modal dialog is open, the shortcuts are ignored, except the zoom keys (Ctrl+=, Ctrl+-, Ctrl+0) and F11. F1 is also ignored while a dialog is open.
 
-**Ctrl+Shift+O** acts on the open tab: Mesh, Run & Monitor or Post-Processing. On any other tab it switches to Post-Processing and shows the banner `There is nothing to open in ParaView on this screen.`
+**Ctrl+Shift+O** acts on the open tab: Mesh, Run & Monitor or Post-Processing. On any other tab it stays on that tab and shows the banner `There is nothing to open in ParaView on this screen.` above it.
 
 ### 3D viewer keys
 
@@ -63,19 +63,19 @@ These keys act while the pointer is over a 3D view or the view has keyboard focu
 | **View** | Full Screen, Zoom In, Zoom Out, Actual Size, Workspace (Geometry, Mesh, Setup, Run, Results), Layouts…, Tools (3D Viewport, Model Tree, Properties, Log, Residuals, Mesh Quality, 3D View 2), Dock All Windows, Reset Layout, Open in ParaView |
 | **Run** | Run, Stop |
 | **Window** | Minimize |
-| **Help** | About StokesFOAM |
+| **Help** | Help Topics (F1), About StokesFOAM |
 
 : Menu bar. {#tbl:menus}
 
 **Edit > Undo** and **Edit > Redo** are application items: they do the same as Ctrl+Z and Ctrl+Y. Cut, Copy, Paste and Select All are the standard Windows items and act in text fields. **Settings…** has no accelerator, because Windows defines no standard one.
 
-F1 has no menu item. Open help with F1 or with the **Help (F1)** button in the page header.
+Open help with F1, **Help > Help Topics**, the palette entry **Help Topics** or the **Help (F1)** button in the page header. F1 and the button close the panel when it is open; **Help Topics** always opens it at the topic of the screen on show.
 
 ### The command palette
 
 **Ctrl+K** opens the command palette. Type part of a command's name, move with the Up and Down arrows, and press Enter. Escape closes it. Tab stays inside the palette, and focus returns to the control that had it. The palette lists **Go to <tab>** for each workflow tab: this is the keyboard way to switch tabs. Chapter 4 lists every command (@tbl:palette).
 
-The palette shows **Redo** with Ctrl+Shift+Z; the Edit menu shows it with Ctrl+Y. Both keys redo.
+The palette and the Edit menu show **Redo** with Ctrl+Y. Ctrl+Shift+Z also redoes.
 
 ### What does not exist
 
