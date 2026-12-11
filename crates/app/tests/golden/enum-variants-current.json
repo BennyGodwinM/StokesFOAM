@@ -29,6 +29,10 @@
     "FollowSystem",
     "Light"
   ],
+  "WallTreatment": [
+    "ResolveWall",
+    "WallFunctions"
+  ],
   "ZoneShape": [
     "Box",
     "ClosedSurface",

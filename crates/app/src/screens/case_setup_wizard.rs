@@ -15,7 +15,7 @@ use case_writer::units::LengthUnit;
 use case_writer::wizard_state::{
     depends_on_inflow_patch, BoundaryField, ErrorLocation, FieldError, FieldId, MeshPatch,
     PatchAssignment, PatchRole, SchemeDefaults, SolverControls, SolverFamily, TurbulenceModel,
-    WizardState, UNASSIGNED_ROLE,
+    WallTreatment, WizardState, UNASSIGNED_ROLE, WALL_TREATMENT_FIELD,
 };
 use change_history::{ChangeEntry, FieldChange};
 use geometry::patch::PatchSet;
@@ -786,6 +786,37 @@ impl CaseSetupWizard {
             .response
             .labelled_by(label.id);
         self.commit_requested |= selected;
+
+        // PHY-05: the wall treatment, with its error (k-epsilon cannot resolve the wall).
+        let label = ui.label(WALL_TREATMENT_FIELD);
+        let treatment = &mut self.wizard.wall_treatment;
+        let mut selected = false;
+        let response = egui::ComboBox::from_id_source("case_setup_wall_treatment")
+            .selected_text(treatment.label())
+            .show_ui(ui, |ui| {
+                for candidate in WallTreatment::ALL {
+                    selected |= crate::widgets::selectable::selectable_value(
+                        ui,
+                        treatment,
+                        candidate,
+                        candidate.label(),
+                    )
+                    .changed();
+                }
+            })
+            .response
+            .labelled_by(label.id);
+        self.commit_requested |= selected;
+        let location = ErrorLocation::WallTreatment;
+        if self.take_focus(&errors, &location) {
+            response.request_focus();
+        }
+        if let Some(error) = self
+            .visible_error(&errors, &location, true)
+            .map(str::to_string)
+        {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
     }
 
     /// PHY-21: the function-object list — forces and force coefficients (switched by "Monitor
@@ -1688,6 +1719,51 @@ mod tests {
             "the message sits directly beneath the field: {message_rect:?} vs {field_rect:?}"
         );
         assert_eq!(h.focused(), Some(inlet_velocity_field_id()));
+    }
+
+    // ---- PHY-05 ------------------------------------------------------------------------
+
+    /// PHY-05: the Boundary Conditions step asks for the wall treatment. Picking "Resolve the
+    /// wall" with k-epsilon is refused on Next with the fix next to the control; with
+    /// Spalart-Allmaras (now offered) the step accepts it.
+    #[test]
+    fn test_phy_05_wall_treatment_and_spalart_allmaras_on_the_boundary_conditions_step() {
+        let dir = unique_dir("phy05");
+        let mut wizard = CaseSetupWizard::default();
+        wizard.start(
+            SolverFamily::SteadyIncompressibleRans,
+            &mesh(&[("inlet", "patch"), ("outlet", "patch")]),
+        );
+        wizard.wizard.patch_roles[0].role = Some(PatchRole::Inlet);
+        wizard.wizard.patch_roles[1].role = Some(PatchRole::Outlet);
+        let mut h = Harness::new(wizard, dir);
+        h.size = egui::vec2(1024.0, 2400.0);
+        h.click_text("Next");
+        assert_eq!(h.wizard.current_step(), WizardStep::BoundaryConditions);
+        h.type_into(field_id(FieldId::InletVelocity), "20");
+        h.type_into(field_id(FieldId::TurbulenceIntensity), "5");
+        h.type_into(field_id(FieldId::TurbulenceLengthScale), "0.01");
+
+        h.click_text(WallTreatment::WallFunctions.label());
+        h.click_text(WallTreatment::ResolveWall.label());
+        assert_eq!(h.wizard.wizard.wall_treatment, WallTreatment::ResolveWall);
+        let output = h.click_text("Next");
+        assert_eq!(h.wizard.current_step(), WizardStep::BoundaryConditions);
+        assert!(
+            text_list(&output)
+                .iter()
+                .any(|t| t.starts_with("k-epsilon cannot resolve the wall")),
+            "the refusal is shown next to the control"
+        );
+
+        h.click_text("kEpsilon");
+        h.click_text("SpalartAllmaras");
+        assert_eq!(
+            h.wizard.wizard.schemes.turbulence_model,
+            TurbulenceModel::SpalartAllmaras
+        );
+        h.click_text("Next");
+        assert_ne!(h.wizard.current_step(), WizardStep::BoundaryConditions);
     }
 
     // ---- PHY-14 ------------------------------------------------------------------------

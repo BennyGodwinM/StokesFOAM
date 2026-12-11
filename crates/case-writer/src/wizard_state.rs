@@ -266,6 +266,42 @@ impl TurbulenceModel {
     }
 }
 
+/// PHY-05: the near-wall treatment. Wall functions bridge the viscous sublayer (first cell at
+/// y+ of about 30 or more); resolving the wall integrates through it (first cell at y+ of about
+/// 1, e.g. from the Mesh tab's y-plus calculator) and needs a model that is valid there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum WallTreatment {
+    #[default]
+    WallFunctions,
+    ResolveWall,
+}
+
+impl WallTreatment {
+    pub const ALL: [WallTreatment; 2] = [WallTreatment::WallFunctions, WallTreatment::ResolveWall];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            WallTreatment::WallFunctions => "Wall functions (first cell y+ 30 or more)",
+            WallTreatment::ResolveWall => "Resolve the wall (first cell y+ about 1)",
+        }
+    }
+
+    /// The change-history value.
+    pub fn history_value(self) -> &'static str {
+        match self {
+            WallTreatment::WallFunctions => "Wall functions",
+            WallTreatment::ResolveWall => "Resolve the wall",
+        }
+    }
+
+    pub fn from_history_value(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.history_value() == value)
+    }
+}
+
+/// PHY-05: the change-history name of the wall-treatment choice.
+pub const WALL_TREATMENT_FIELD: &str = "Wall treatment";
+
 /// A small, documented, fixed set of simpleFoam-appropriate schemes — not a scheme-
 /// recommendation engine computed from the mesh/flow regime (see this epic's Context).
 /// TOR-03-IKDRVS2: these are what get written when the user doesn't override them.
@@ -348,6 +384,8 @@ pub enum ErrorLocation {
     ForceMonitoring,
     /// PHY-21: the function-object choices (e.g. surface sampling with no Wall patch).
     FunctionObjects,
+    /// PHY-05: the wall treatment (resolving the wall with a model that cannot).
+    WallTreatment,
     /// Writing the case to disk (not a form field).
     CaseDirectory,
 }
@@ -477,6 +515,10 @@ pub struct WizardState {
     /// (which `force_monitoring` switches). Older project files select none.
     #[serde(default)]
     pub function_objects: FunctionObjectChoices,
+    /// PHY-05: how the turbulence model treats walls. Older project files use wall functions,
+    /// which is what they always wrote.
+    #[serde(default)]
+    pub wall_treatment: WallTreatment,
 }
 
 /// PHY-21: the optional function objects, each off until the user picks it.
@@ -1117,7 +1159,20 @@ impl WizardState {
         errors.extend(self.flow_angle_errors());
         errors.extend(self.force_references(unit).err().unwrap_or_default());
         errors.extend(self.function_objects_config(unit).err().unwrap_or_default());
+        errors.extend(self.wall_treatment_error());
         errors
+    }
+
+    /// PHY-05: standard k-epsilon is a high-Reynolds model, so it cannot resolve the wall.
+    pub fn wall_treatment_error(&self) -> Option<FieldError> {
+        (self.wall_treatment == WallTreatment::ResolveWall
+            && self.schemes.turbulence_model == TurbulenceModel::KEpsilon)
+            .then(|| FieldError {
+                location: ErrorLocation::WallTreatment,
+                message: "k-epsilon cannot resolve the wall: it is valid only away from it. \
+                          Choose wall functions, or the kOmegaSST or SpalartAllmaras model."
+                    .to_string(),
+            })
     }
 
     /// PHY-21: the selected function objects as written — probe points in metres, the residual
@@ -1659,6 +1714,10 @@ impl WizardState {
             TURBULENCE_MODEL_FIELD.to_string(),
             self.schemes.turbulence_model.name().to_string(),
         ));
+        values.push((
+            WALL_TREATMENT_FIELD.to_string(),
+            self.wall_treatment.history_value().to_string(),
+        ));
         for (id, name) in
             &HISTORY_FIELDS[SCHEME_HISTORY_FIELDS_START..SOLVER_CONTROL_HISTORY_FIELDS_START]
         {
@@ -1754,6 +1813,11 @@ impl WizardState {
                     ))
                 }
             };
+            return Ok(true);
+        }
+        if field == WALL_TREATMENT_FIELD {
+            self.wall_treatment = WallTreatment::from_history_value(value)
+                .ok_or_else(|| format!("'{value}' is not a wall treatment this wizard offers"))?;
             return Ok(true);
         }
         if field == TURBULENCE_MODEL_FIELD {

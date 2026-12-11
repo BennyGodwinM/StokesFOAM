@@ -31,7 +31,8 @@
 use crate::units::LengthUnit;
 use crate::wizard_state::{
     flow_direction, BoundaryField, ErrorLocation, FieldCondition, FieldError, ForceReferences,
-    PatchAssignment, PatchRole, PhysicalInputs, SolverSettings, TurbulenceModel, WizardState,
+    PatchAssignment, PatchRole, PhysicalInputs, SolverSettings, TurbulenceModel, WallTreatment,
+    WizardState,
 };
 use std::path::Path;
 
@@ -918,6 +919,9 @@ fn pressure_field_text(state: &WizardState) -> String {
 /// `k`, `epsilon`, or `omega`: fixed at the inflow value on inlets, `inletOutlet` on outlets and
 /// freestream patches, the model's wall function on walls.
 fn turbulence_field_text(state: &WizardState, field: &str, value: f64) -> String {
+    // PHY-05: resolving the wall, k is (almost) zero there; omega keeps its wall function,
+    // which gives the viscous-sublayer value when the first cell is at y+ of about 1.
+    let resolve = state.wall_treatment == WallTreatment::ResolveWall;
     let (dims, wall_function) = match field {
         "k" => ("[0 2 -2 0 0 0 0]", "kqRWallFunction"),
         "epsilon" => ("[0 2 -3 0 0 0 0]", "epsilonWallFunction"),
@@ -930,6 +934,9 @@ fn turbulence_field_text(state: &WizardState, field: &str, value: f64) -> String
         PatchRole::Outlet | PatchRole::Freestream => format!(
             "        type inletOutlet;\n        inletValue uniform {value};\n        value uniform {value};\n"
         ),
+        PatchRole::Wall if resolve && field == "k" => {
+            format!("        type fixedValue;\n        value uniform {LOW_RE_WALL_K:e};\n")
+        }
         PatchRole::Wall => {
             format!("        type {wall_function};\n        value uniform {value};\n")
         }
@@ -937,6 +944,10 @@ fn turbulence_field_text(state: &WizardState, field: &str, value: f64) -> String
     });
     field_file("volScalarField", field, dims, &value.to_string(), boundary)
 }
+
+/// PHY-05: k on a resolved wall — effectively zero (OpenFOAM's own low-Re tutorials use a
+/// small positive value so the model's k-based terms stay defined).
+pub const LOW_RE_WALL_K: f64 = 1e-10;
 
 /// PHY-05: Spalart-Allmaras' `nuTilda` — 3ν at the inflow (the usual fully turbulent
 /// freestream value), `inletOutlet` on outlets and freestream patches, 0 on walls.
@@ -964,9 +975,15 @@ fn nu_tilda_field_text(state: &WizardState, nu: f64) -> String {
 
 fn nut_field_text(state: &WizardState, model: TurbulenceModel) -> String {
     // PHY-05: Spalart-Allmaras has no k, so its walls use Spalding's law (valid at any y+).
-    let wall = match model {
-        TurbulenceModel::SpalartAllmaras => "nutUSpaldingWallFunction",
-        TurbulenceModel::KEpsilon | TurbulenceModel::KOmegaSst => "nutkWallFunction",
+    // PHY-05: resolving the wall, nut uses the low-Re wall condition (nut 0 at the wall).
+    let wall = match (state.wall_treatment, model) {
+        (WallTreatment::ResolveWall, _) => "nutLowReWallFunction",
+        (WallTreatment::WallFunctions, TurbulenceModel::SpalartAllmaras) => {
+            "nutUSpaldingWallFunction"
+        }
+        (WallTreatment::WallFunctions, TurbulenceModel::KEpsilon | TurbulenceModel::KOmegaSst) => {
+            "nutkWallFunction"
+        }
     };
     let boundary = patch_boundary_entries(state, |role| match role {
         PatchRole::Wall => format!("        type {wall};\n        value uniform 0;\n"),
@@ -1562,6 +1579,73 @@ mod tests {
 
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// PHY-05: resolving the wall writes the low-Re wall conditions — k fixed at 1e-10, nut
+    /// `nutLowReWallFunction` (omega keeps `omegaWallFunction`, nuTilda 0) — and k-epsilon,
+    /// which cannot resolve the wall, is refused with the fix.
+    #[test]
+    fn test_phy_05_wall_treatment_resolve_the_wall() {
+        let wall =
+            |dir: &Path, f: &str| boundary_entry(&read(dir, &format!("0/{f}")), "walls").unwrap();
+        for (model, expected) in [
+            (
+                TurbulenceModel::KOmegaSst,
+                vec![
+                    ("k", "type fixedValue;\n        value uniform 1e-10;"),
+                    ("nut", "type nutLowReWallFunction;"),
+                    ("omega", "type omegaWallFunction;"),
+                ],
+            ),
+            (
+                TurbulenceModel::SpalartAllmaras,
+                vec![
+                    ("nut", "type nutLowReWallFunction;"),
+                    ("nuTilda", "type fixedValue;\n        value uniform 0;"),
+                ],
+            ),
+        ] {
+            let dir = meshed_case_dir(&format!("phy05-resolve-{}", model.name()));
+            let mut state = valid_state();
+            state.schemes.turbulence_model = model;
+            state.wall_treatment = WallTreatment::ResolveWall;
+            write_case(&dir, &state, M).unwrap();
+            for (field, start) in expected {
+                let entry = wall(&dir, field);
+                assert!(
+                    entry.trim_start().starts_with(start),
+                    "{model:?} 0/{field}: {entry}"
+                );
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        let mut state = valid_state();
+        state.wall_treatment = WallTreatment::ResolveWall;
+        let errors = state.all_errors(M);
+        let error = errors
+            .iter()
+            .find(|e| e.location == ErrorLocation::WallTreatment)
+            .expect("k-epsilon cannot resolve the wall");
+        assert!(error.message.contains("Choose wall functions"));
+        let dir = meshed_case_dir("phy05-resolve-ke");
+        assert!(write_case(&dir, &state, M).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Recorded and replayed through the change history.
+        let mut replayed = valid_state();
+        let value = state
+            .history_field_values()
+            .into_iter()
+            .find(|(f, _)| f == crate::wizard_state::WALL_TREATMENT_FIELD)
+            .unwrap()
+            .1;
+        assert_eq!(value, "Resolve the wall");
+        assert_eq!(
+            replayed.apply_history_field(crate::wizard_state::WALL_TREATMENT_FIELD, &value),
+            Ok(true)
+        );
+        assert_eq!(replayed.wall_treatment, WallTreatment::ResolveWall);
     }
 
     /// PHY-05: a Spalart-Allmaras case passes the same pre-run check every run start makes
