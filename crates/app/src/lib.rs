@@ -21,3 +21,4 @@ pub mod widgets;
 pub mod window_close;
 pub mod window_min_size;
 pub mod window_placement;
+pub mod workspace;
