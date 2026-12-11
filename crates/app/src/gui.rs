@@ -3523,6 +3523,8 @@ impl StokesFoamApp {
             egui::Window::new("About StokesFOAM")
                 .collapsible(false)
                 .resizable(false)
+                // Centred like every other dialog, not over the screen's heading.
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                 .fade_in(true)
                 .show(ctx, |ui| {
                     ui.set_max_width(ABOUT_DIALOG_WIDTH);

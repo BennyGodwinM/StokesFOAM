@@ -1529,82 +1529,90 @@ pub fn data_table(
     );
     let mut first_selected: Option<f32> = None;
     let mut list_top = None;
-    egui::ScrollArea::vertical()
-        .id_source(id.with("scroll"))
-        .max_height(max_height)
-        .auto_shrink([false, true])
-        .show_rows(ui, row_h, rows, |ui, range| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            let start = range.start;
-            for row in range {
-                let (rect, r) = ui.allocate_exact_size(Vec2::new(total, row_h), Sense::click());
-                if row == start {
-                    list_top = Some(rect.min.y - row_h * start as f32);
-                }
-                let is_sel = selected(row);
-                r.widget_info(|| {
-                    WidgetInfo::selected(WidgetType::SelectableLabel, true, is_sel, "Row")
-                });
-                let hover = motion::bool_t(
-                    ui.ctx(),
-                    id.with(("hover", row)),
-                    r.hovered(),
-                    duration::FAST,
-                    Easing::EaseOut,
-                );
-                let sel = motion::bool_t(
-                    ui.ctx(),
-                    id.with(("sel", row)),
-                    is_sel,
-                    duration::FAST,
-                    Easing::EaseOut,
-                );
-                if is_sel && first_selected.is_none() {
-                    first_selected = Some(row as f32);
-                }
-                {
-                    let p = ui.painter();
-                    p.rect_filled(rect, Rounding::ZERO, rgb_with_alpha(tk.hover, hover));
-                    if sel > 0.0 {
-                        p.rect_filled(
-                            rect,
-                            Rounding::ZERO,
-                            color32(tk.accent_fill).gamma_multiply(0.16 * sel),
+    // The rows get their own room: on a scrolling screen `ui` only offers what is left of the
+    // first screenful, so a table further down was squashed to a row or two (screenshot review).
+    let rows_height = (row_h * rows.max(1) as f32).min(max_height);
+    ui.allocate_ui(Vec2::new(total, rows_height), |ui| {
+        // Rows touch: `show_rows` sizes the list with this spacing, so it must be the one the
+        // rows are laid out with (otherwise the list scrolls on into empty space).
+        ui.spacing_mut().item_spacing.y = 0.0;
+        egui::ScrollArea::vertical()
+            .id_source(id.with("scroll"))
+            .max_height(max_height)
+            .auto_shrink([false, true])
+            .show_rows(ui, row_h, rows, |ui, range| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let start = range.start;
+                for row in range {
+                    let (rect, r) = ui.allocate_exact_size(Vec2::new(total, row_h), Sense::click());
+                    if row == start {
+                        list_top = Some(rect.min.y - row_h * start as f32);
+                    }
+                    let is_sel = selected(row);
+                    r.widget_info(|| {
+                        WidgetInfo::selected(WidgetType::SelectableLabel, true, is_sel, "Row")
+                    });
+                    let hover = motion::bool_t(
+                        ui.ctx(),
+                        id.with(("hover", row)),
+                        r.hovered(),
+                        duration::FAST,
+                        Easing::EaseOut,
+                    );
+                    let sel = motion::bool_t(
+                        ui.ctx(),
+                        id.with(("sel", row)),
+                        is_sel,
+                        duration::FAST,
+                        Easing::EaseOut,
+                    );
+                    if is_sel && first_selected.is_none() {
+                        first_selected = Some(row as f32);
+                    }
+                    {
+                        let p = ui.painter();
+                        p.rect_filled(rect, Rounding::ZERO, rgb_with_alpha(tk.hover, hover));
+                        if sel > 0.0 {
+                            p.rect_filled(
+                                rect,
+                                Rounding::ZERO,
+                                color32(tk.accent_fill).gamma_multiply(0.16 * sel),
+                            );
+                        }
+                        p.hline(
+                            rect.x_range(),
+                            rect.max.y - 0.5,
+                            Stroke::new(stroke::HAIRLINE, color32(tk.hairline)),
                         );
                     }
-                    p.hline(
-                        rect.x_range(),
-                        rect.max.y - 0.5,
-                        Stroke::new(stroke::HAIRLINE, color32(tk.hairline)),
-                    );
+                    let mut x = rect.min.x;
+                    for (c, (col, w)) in columns.iter().zip(&widths).enumerate() {
+                        let cell_rect =
+                            Rect::from_min_size(Pos2::new(x, rect.min.y), Vec2::new(*w, row_h))
+                                .shrink2(Vec2::new(space::S, 0.0));
+                        let layout = if col.numeric {
+                            egui::Layout::right_to_left(egui::Align::Center)
+                        } else {
+                            egui::Layout::left_to_right(egui::Align::Center)
+                        };
+                        let mut child = ui.child_ui(cell_rect, layout, None);
+                        child.set_clip_rect(cell_rect.intersect(ui.clip_rect()));
+                        child.spacing_mut().item_spacing.x = space::XS;
+                        cell(&mut child, row, c);
+                        x += w;
+                    }
+                    let focus = motion::focus_ring(ui.ctx(), id.with(("f", row)), r.has_focus());
+                    paint_focus_ring(ui, rect.shrink(2.0), radius::SM, focus);
+                    if r.clicked() {
+                        click = TableClick {
+                            row: Some(row),
+                            modifiers: ui.input(|i| i.modifiers),
+                        };
+                    }
+                    on_row(row, &r);
                 }
-                let mut x = rect.min.x;
-                for (c, (col, w)) in columns.iter().zip(&widths).enumerate() {
-                    let cell_rect =
-                        Rect::from_min_size(Pos2::new(x, rect.min.y), Vec2::new(*w, row_h))
-                            .shrink2(Vec2::new(space::S, 0.0));
-                    let layout = if col.numeric {
-                        egui::Layout::right_to_left(egui::Align::Center)
-                    } else {
-                        egui::Layout::left_to_right(egui::Align::Center)
-                    };
-                    let mut child = ui.child_ui(cell_rect, layout, None);
-                    child.set_clip_rect(cell_rect.intersect(ui.clip_rect()));
-                    child.spacing_mut().item_spacing.x = space::XS;
-                    cell(&mut child, row, c);
-                    x += w;
-                }
-                let focus = motion::focus_ring(ui.ctx(), id.with(("f", row)), r.has_focus());
-                paint_focus_ring(ui, rect.shrink(2.0), radius::SM, focus);
-                if r.clicked() {
-                    click = TableClick {
-                        row: Some(row),
-                        modifiers: ui.input(|i| i.modifiers),
-                    };
-                }
-                on_row(row, &r);
-            }
-        });
+            });
+    });
     // The selection bar glides to the first selected row on screen.
     if let (Some(row), Some(top)) = (first_selected, list_top) {
         let y = motion::glide(
@@ -1766,6 +1774,42 @@ mod tests {
             walk(&c.shape, &mut v);
         }
         v
+    }
+
+    /// Screenshot review — Given a data table below the first screenful of a scrolling screen
+    /// (the Mesh checks under the viewport), Then it still takes the height of its rows instead
+    /// of what was left of the first screenful.
+    #[test]
+    fn test_a_table_below_the_fold_keeps_its_rows_height() {
+        let columns = [Column {
+            header: "Check",
+            numeric: false,
+            width: 0.0,
+        }];
+        let mut height = 0.0;
+        run_ui(Mode::Dark, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.add_space(900.0);
+                let top = ui.cursor().min.y;
+                data_table(
+                    ui,
+                    "below_the_fold",
+                    &columns,
+                    10,
+                    28.0 * 10.0,
+                    |_| false,
+                    |ui, row, _| {
+                        ui.label(format!("row {row}"));
+                    },
+                    |_, _| {},
+                );
+                height = ui.cursor().min.y - top;
+            });
+        });
+        assert!(
+            height >= 24.0 + 28.0 * 10.0,
+            "header and ten rows take {height} points"
+        );
     }
 
     #[test]
