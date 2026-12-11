@@ -242,14 +242,15 @@ pub fn nice_floor(raw: f32) -> f32 {
     nice * base
 }
 
-/// A compact label for `v` given the range it sits in: fixed decimals for ordinary magnitudes,
-/// scientific notation for very large or very small ones.
+/// A compact label for `v` given the range it sits in: plain decimals from 0.001 up to 10^7
+/// (absolute pressures in Pa stay readable), as many as the span needs; scientific notation
+/// outside that.
 pub fn format_value(v: f32, span: f32) -> String {
     if v == 0.0 {
         return "0".to_string();
     }
     let a = v.abs();
-    if !(1e-3..1e5).contains(&a) {
+    if !(1e-3..1e7).contains(&a) {
         return format!("{v:.3e}");
     }
     let span = span.abs().max(a * 1e-6);
@@ -365,7 +366,8 @@ mod tests {
         assert_eq!(format_value(0.0, 1.0), "0");
         assert_eq!(format_value(12.5, 10.0), "12.5");
         assert_eq!(format_value(12.5, 1.0), "12.50");
-        assert_eq!(format_value(101_400.0, 100.0), "1.014e5");
+        assert_eq!(format_value(101_400.0, 100.0), "101400");
+        assert_eq!(format_value(2.5e8, 1e8), "2.500e8");
         assert_eq!(format_value(0.0002, 0.001), "2.000e-4");
     }
 }

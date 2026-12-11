@@ -125,3 +125,73 @@ pub fn write_png(
     let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
     writer.write_image_data(rgba).map_err(|e| e.to_string())
 }
+
+/// Renders a whole egui frame (`output` from `Context::run`) off-screen through `rs` (whose
+/// `target_format` must be `Rgba8Unorm`), paint callbacks included, so the real UI with its
+/// 3D viewers can be captured without a window. Returns straight-alpha RGBA8 pixels.
+pub fn render_full_output(
+    ctx: &egui::Context,
+    rs: &egui_wgpu::RenderState,
+    output: egui::FullOutput,
+) -> (Vec<u8>, u32, u32) {
+    let ppp = output.pixels_per_point;
+    let rect = ctx.screen_rect();
+    let size = [
+        (rect.width() * ppp).round() as u32,
+        (rect.height() * ppp).round() as u32,
+    ];
+    let primitives = ctx.tessellate(output.shapes, ppp);
+    let (device, queue) = (&rs.device, &rs.queue);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("ui_capture"),
+        size: wgpu::Extent3d {
+            width: size[0],
+            height: size[1],
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let screen = egui_wgpu::ScreenDescriptor {
+        size_in_pixels: size,
+        pixels_per_point: ppp,
+    };
+    let extra = {
+        let mut renderer = rs.renderer.write();
+        for (id, delta) in &output.textures_delta.set {
+            renderer.update_texture(device, queue, *id, delta);
+        }
+        let extra = renderer.update_buffers(device, queue, &mut encoder, &primitives, &screen);
+        let view = texture.create_view(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ui_capture"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            renderer.render(&mut pass, &primitives, &screen);
+        }
+        for id in &output.textures_delta.free {
+            renderer.free_texture(id);
+        }
+        extra
+    };
+    queue.submit(extra);
+    let mut pixels = read_texture(device, queue, encoder, &texture, size);
+    unpremultiply(&mut pixels);
+    (pixels, size[0], size[1])
+}

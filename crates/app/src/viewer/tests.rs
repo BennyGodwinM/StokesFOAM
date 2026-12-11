@@ -366,6 +366,18 @@ fn block_on<F: std::future::Future>(future: F) -> F::Output {
 }
 
 pub(crate) fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
+    let rs = render_state()?;
+    let (device, queue) = (rs.device.clone(), rs.queue.clone());
+    drop(rs);
+    Some((
+        std::sync::Arc::into_inner(device)?,
+        std::sync::Arc::into_inner(queue)?,
+    ))
+}
+
+/// An `egui_wgpu::RenderState` on the first adapter (lavapipe on CI), rendering to
+/// `Rgba8Unorm` like the off-screen captures expect; `None` (with a SKIPPED note) without one.
+pub(crate) fn render_state() -> Option<egui_wgpu::RenderState> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::default());
     let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
@@ -377,7 +389,7 @@ pub(crate) fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
         return None;
     };
     let limits = adapter.limits();
-    block_on(adapter.request_device(
+    let (device, queue) = block_on(adapter.request_device(
         &wgpu::DeviceDescriptor {
             label: Some("viewer_test"),
             required_features: wgpu::Features::empty(),
@@ -385,7 +397,17 @@ pub(crate) fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
         },
         None,
     ))
-    .ok()
+    .ok()?;
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let renderer = egui_wgpu::Renderer::new(&device, format, None, 1);
+    Some(egui_wgpu::RenderState {
+        adapter: std::sync::Arc::new(adapter),
+        available_adapters: std::sync::Arc::from(Vec::new()),
+        device: std::sync::Arc::new(device),
+        queue: std::sync::Arc::new(queue),
+        target_format: format,
+        renderer: std::sync::Arc::new(egui::mutex::RwLock::new(renderer)),
+    })
 }
 
 const W: u32 = 256;
@@ -727,4 +749,358 @@ fn png_export_writes_the_pixels() {
     assert_eq!((info.width, info.height), (3, 2));
     assert_eq!(&buf[..4], &[255, 0, 0, 255]);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- Benchmark ---------------------------------------------------------------------------
+
+/// Renders `draw` `frames` times into one persistent 1920x1080 target and returns the mean
+/// milliseconds per frame (GPU work waited for, so this is end-to-end frame time).
+fn time_frames(
+    renderer: &mut render::ViewerRenderer,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    draw: &render::SceneDraw,
+    size: [u32; 2],
+    frames: u32,
+) -> f64 {
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let token = std::sync::Arc::new(());
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("bench_target"),
+        size: wgpu::Extent3d {
+            width: size[0],
+            height: size[1],
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = target.create_view(&Default::default());
+    let frame = |renderer: &mut render::ViewerRenderer| {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        renderer.prepare(device, queue, &mut encoder, 7, &token, size, format, draw);
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("bench_composite"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            renderer.paint(&mut pass, 7, format);
+        }
+        queue.submit(Some(encoder.finish()));
+        device.poll(wgpu::Maintain::Wait);
+    };
+    frame(renderer); // first frame: upload and target creation
+    let t = Instant::now();
+    for _ in 0..frames {
+        frame(renderer);
+    }
+    t.elapsed().as_secs_f64() * 1000.0 / frames as f64
+}
+
+/// Performance benchmark (implementation-plan §2.1: 5M triangles at >= 30 FPS at 1920x1080).
+/// Run with `cargo test -p app --release --lib viewer::tests::bench -- --ignored --nocapture`.
+/// On a machine without a GPU this measures lavapipe (CPU rasteriser); on a real GPU set
+/// `WGPU_BACKEND=dx12` or `vulkan` and run the same command.
+#[test]
+#[ignore = "benchmark; run explicitly"]
+fn bench_build_upload_and_frame_time() {
+    for (rings, segments) in [(500u32, 1000u32), (1250, 2000)] {
+        let input = sphere(1.0, rings, segments);
+        let tris = input.triangles.len();
+        // Before: the old viewport rebuilt a non-indexed vertex array every frame.
+        let old_mesh = geometry::mesh::TriangleMesh {
+            vertices: input.positions.clone(),
+            triangles: input.triangles.clone(),
+        };
+        let t = Instant::now();
+        let old = crate::viewport::build_vertex_data_with_overlay(&old_mesh, None);
+        let old_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let old_bytes = std::mem::size_of_val(old.as_slice());
+        drop(old);
+
+        let prepared = PreparedMesh::build(input, 30.0);
+        let b = &prepared.timings;
+        eprintln!(
+            "{tris} tris: before per-frame vertex build {old_ms:.0} ms ({:.0} MB per frame); \
+             after one-off build {:.0} ms (bvh {:.0}, normals {:.0}, edges {:.0}, lod {:.0})",
+            old_bytes as f64 / 1e6,
+            b.total_ms,
+            b.bvh_ms,
+            b.normals_ms,
+            b.edges_ms,
+            b.lod_ms
+        );
+        let Some((device, queue)) = gpu() else {
+            continue;
+        };
+        let mut v = Viewer::new();
+        v.install(prepared);
+        let size = [1920u32, 1080];
+        let r = Rect::from_min_size(Pos2::ZERO, Vec2::new(size[0] as f32, size[1] as f32));
+        v.last_rect = Some(r);
+        v.settings.show_view_cube = false;
+        let draw = v.build_draw(r, 1.0, false).expect("mesh");
+        let mut renderer = render::ViewerRenderer::new(&device);
+        let t = Instant::now();
+        let still = time_frames(&mut renderer, &device, &queue, &draw, size, 5);
+        let total = t.elapsed().as_secs_f64() * 1000.0;
+        v.gesture = Gesture::Orbit;
+        let draw = v.build_draw(r, 1.0, false).expect("mesh");
+        let moving = time_frames(&mut renderer, &device, &queue, &draw, size, 5);
+        eprintln!(
+            "{tris} tris @1920x1080: first frame incl. upload ~{:.0} ms; still {still:.1} ms \
+             ({:.1} fps); orbiting (LOD) {moving:.1} ms ({:.1} fps)",
+            total - still * 5.0,
+            1000.0 / still,
+            1000.0 / moving
+        );
+    }
+}
+
+// ---- Gallery -----------------------------------------------------------------------------
+
+/// A structured hex block `[0,2]x[0,1]x[0,1]` as a volume mesh plus its boundary surface, with
+/// a smooth per-cell field, for slice and field-colouring screenshots.
+fn hex_block(n: [usize; 3]) -> (MeshInput, VolumeMesh, Vec<f32>, Vec<f32>) {
+    let size = [2.0f64, 1.0, 1.0];
+    let pid = |i: usize, j: usize, k: usize| i + (n[0] + 1) * (j + (n[1] + 1) * k);
+    let cid = |i: usize, j: usize, k: usize| i + n[0] * (j + n[1] * k);
+    let mut points = Vec::new();
+    for k in 0..=n[2] {
+        for j in 0..=n[1] {
+            for i in 0..=n[0] {
+                points.push([
+                    size[0] * i as f64 / n[0] as f64,
+                    size[1] * j as f64 / n[1] as f64,
+                    size[2] * k as f64 / n[2] as f64,
+                ]);
+            }
+        }
+    }
+    let cells = n[0] * n[1] * n[2];
+    let field: Vec<f32> = (0..cells)
+        .map(|c| {
+            let (i, j, k) = (c % n[0], (c / n[0]) % n[1], c / (n[0] * n[1]));
+            let x = (i as f32 + 0.5) / n[0] as f32 * 2.0;
+            let y = (j as f32 + 0.5) / n[1] as f32;
+            let z = (k as f32 + 0.5) / n[2] as f32;
+            101_325.0 + 900.0 * ((2.2 * x).sin() * (3.0 * y).cos() + 0.6 * z)
+        })
+        .collect();
+    let (mut internal, mut boundary) = (Vec::new(), Vec::new());
+    for k in 0..n[2] {
+        for j in 0..n[1] {
+            for i in 0..n[0] {
+                let c = cid(i, j, k);
+                // The three faces at the cell's low sides, shared with the previous cell.
+                let lo = [
+                    (
+                        vec![
+                            pid(i, j, k),
+                            pid(i, j + 1, k),
+                            pid(i, j + 1, k + 1),
+                            pid(i, j, k + 1),
+                        ],
+                        i > 0,
+                        0,
+                    ),
+                    (
+                        vec![
+                            pid(i, j, k),
+                            pid(i, j, k + 1),
+                            pid(i + 1, j, k + 1),
+                            pid(i + 1, j, k),
+                        ],
+                        j > 0,
+                        1,
+                    ),
+                    (
+                        vec![
+                            pid(i, j, k),
+                            pid(i + 1, j, k),
+                            pid(i + 1, j + 1, k),
+                            pid(i, j + 1, k),
+                        ],
+                        k > 0,
+                        2,
+                    ),
+                ];
+                for (face, shared, axis) in lo {
+                    if shared {
+                        let other = match axis {
+                            0 => cid(i - 1, j, k),
+                            1 => cid(i, j - 1, k),
+                            _ => cid(i, j, k - 1),
+                        };
+                        internal.push((face, other, c));
+                    } else {
+                        boundary.push((face, c));
+                    }
+                }
+                // High sides on the domain boundary.
+                if i + 1 == n[0] {
+                    boundary.push((
+                        vec![
+                            pid(i + 1, j, k),
+                            pid(i + 1, j, k + 1),
+                            pid(i + 1, j + 1, k + 1),
+                            pid(i + 1, j + 1, k),
+                        ],
+                        c,
+                    ));
+                }
+                if j + 1 == n[1] {
+                    boundary.push((
+                        vec![
+                            pid(i, j + 1, k),
+                            pid(i + 1, j + 1, k),
+                            pid(i + 1, j + 1, k + 1),
+                            pid(i, j + 1, k + 1),
+                        ],
+                        c,
+                    ));
+                }
+                if k + 1 == n[2] {
+                    boundary.push((
+                        vec![
+                            pid(i, j, k + 1),
+                            pid(i, j + 1, k + 1),
+                            pid(i + 1, j + 1, k + 1),
+                            pid(i + 1, j, k + 1),
+                        ],
+                        c,
+                    ));
+                }
+            }
+        }
+    }
+    let mut vol = VolumeMesh {
+        points: points.clone(),
+        ..Default::default()
+    };
+    for (f, o, nb) in internal {
+        vol.faces.push(f);
+        vol.owner.push(o);
+        vol.neighbour.push(nb);
+    }
+    let mut surface = MeshInput {
+        positions: points.iter().map(|p| p.map(|v| v as f32)).collect(),
+        ..Default::default()
+    };
+    let mut tri_values = Vec::new();
+    for (f, o) in boundary {
+        let face = vol.faces.len() as u32;
+        surface
+            .triangles
+            .push([f[0] as u32, f[1] as u32, f[2] as u32]);
+        surface
+            .triangles
+            .push([f[0] as u32, f[2] as u32, f[3] as u32]);
+        surface.triangle_cell.extend([o as u32; 2]);
+        surface.triangle_face.extend([face; 2]);
+        tri_values.extend([field[o]; 2]);
+        vol.faces.push(f);
+        vol.owner.push(o);
+    }
+    (surface, vol, tri_values, field)
+}
+
+/// Viewer widget gallery: a field-coloured block with a slice and its 2D side view, legend
+/// in the monospace font, in the dark and light themes. Writes PNGs to `STOKESFOAM_GALLERY`
+/// (default `docs/verification/viewer`). Run with
+/// `cargo test -p app --lib viewer::tests::widget_gallery -- --ignored --nocapture`.
+#[test]
+#[ignore = "writes screenshots; run explicitly"]
+fn widget_gallery() {
+    let Some(rs) = render_state() else {
+        return;
+    };
+    let out_dir = std::env::var("STOKESFOAM_GALLERY")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/verification/viewer")
+        });
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let (surface, vol, tri_values, cell_values) = hex_block([40, 20, 20]);
+    let shots = [
+        (
+            "viewer-field-slice-dark",
+            true,
+            DisplayMode::Surface,
+            ColorMap::BrandSequential,
+        ),
+        (
+            "viewer-field-edges-light",
+            false,
+            DisplayMode::SurfaceEdges,
+            ColorMap::Viridis,
+        ),
+    ];
+    for (name, dark, display, colormap) in shots {
+        let mut v = Viewer::new();
+        v.set_units("m", 1.0);
+        v.set_mesh(surface.clone(), true);
+        v.set_volume_mesh(Some(vol.clone()));
+        v.set_fields(
+            vec![Field {
+                name: "p".into(),
+                unit: "Pa".into(),
+                values: tri_values.clone(),
+                cell_values: cell_values.clone(),
+            }],
+            true,
+        );
+        v.settings.display = display;
+        v.settings.colormap = colormap;
+        if dark {
+            v.slice.on = true;
+            v.slice.axis = ClipAxis::Y;
+            v.slice.offset = 0.5;
+        }
+        let ctx = egui::Context::default();
+        ctx.set_visuals(if dark {
+            egui::Visuals::dark()
+        } else {
+            egui::Visuals::light()
+        });
+        let size = Vec2::new(1280.0, 800.0);
+        let mut textures = egui::TexturesDelta::default();
+        let mut output = None;
+        for _ in 0..30 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            let mut out = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.heading("Results");
+                    let avail = ui.available_size();
+                    v.show(ui, Some(&rs), avail, &mut |_, _| {});
+                });
+            });
+            textures.append(std::mem::take(&mut out.textures_delta));
+            output = Some(out);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let mut output = output.unwrap();
+        output.textures_delta = textures;
+        let (px, w, h) = export::render_full_output(&ctx, &rs, output);
+        let path = out_dir.join(format!("{name}.png"));
+        export::write_png(&path, &px, w, h).unwrap();
+        eprintln!("wrote {}", path.display());
+    }
 }

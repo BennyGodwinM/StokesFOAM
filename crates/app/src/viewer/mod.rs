@@ -39,6 +39,9 @@ const INLINE_PREPARE_TRIANGLES: usize = 150_000;
 /// Camera transition length.
 const TRANSITION_S: f64 = 0.2;
 
+/// Patch id for faces that belong to no patch (drawn in the neutral surface colour).
+pub const NO_PATCH: u32 = u32::MAX;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DisplayMode {
     Surface,
@@ -741,7 +744,8 @@ impl Viewer {
             .into_par_iter()
             .map(|i| {
                 let src = mesh.order[i] as usize;
-                let patch = mesh.patch.get(i).copied();
+                // `NO_PATCH` marks faces that belong to no patch yet: neutral, not a palette colour.
+                let patch = mesh.patch.get(i).copied().filter(|&p| p != NO_PATCH);
                 let rgb = match color_by {
                     ColorBy::Patch => {
                         patch.map_or(surface, |p| PATCH_PALETTE[p as usize % PATCH_PALETTE.len()])
@@ -1064,7 +1068,8 @@ impl Viewer {
         self.poll_pending(ui.ctx());
 
         let mut out_response = None;
-        ui.allocate_ui(size, |ui| {
+        // Top-down whatever the parent's layout (the 2D side view sits in a horizontal row).
+        ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
             ui.set_min_size(size);
             ui.spacing_mut().item_spacing.y = 0.0;
             self.toolbar(ui, render_state);
@@ -1948,6 +1953,9 @@ impl Viewer {
             let secondary = response.dragged_by(PointerButton::Secondary);
             self.gesture = if primary && self.gizmo_hit(origin, rect) {
                 Gesture::Gizmo
+            } else if secondary && self.settings.drag_selects {
+                // Left drag box-selects here, so the right button orbits.
+                Gesture::Orbit
             } else if middle || secondary || (primary && modifiers.shift) {
                 Gesture::Pan
             } else if primary && modifiers.command {
@@ -2350,6 +2358,9 @@ impl Viewer {
                 side.settings.mapping = self.settings.mapping;
             }
             side.settings.display = DisplayMode::SurfaceEdges;
+            // The main view already carries the legend and the view cube.
+            side.settings.show_legend = false;
+            side.settings.show_view_cube = false;
             let axis = if n.x.abs() > 0.99 {
                 Some(0)
             } else if n.y.abs() > 0.99 {
@@ -2537,12 +2548,15 @@ impl Viewer {
                         let d = lo + (hi - lo) * self.clip.offset;
                         bounds.center() + n * (d - n.dot(bounds.center()))
                     };
-                    let r = bounds.radius() * 1.05;
+                    // The box's half-extent along each in-plane axis, plus a small margin.
+                    let half = (bounds.max - bounds.min) * 0.5;
+                    let ru = u.abs().dot(half) * 1.06;
+                    let rv = v.abs().dot(half) * 1.06;
                     let corners: Vec<Pos2> = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
                         .iter()
                         .filter_map(|(x, y)| {
                             self.camera
-                                .world_to_screen(center + u * (r * x) + v * (r * y), rect)
+                                .world_to_screen(center + u * (ru * x) + v * (rv * y), rect)
                         })
                         .collect();
                     if corners.len() == 4 {
@@ -2831,4 +2845,4 @@ pub fn group_thousands(n: usize) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

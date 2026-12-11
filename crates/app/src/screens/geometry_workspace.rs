@@ -220,7 +220,7 @@ pub struct GeometryWorkspace {
     /// ctrl-click = add a face, drag a rectangle on the preview = box-select) and the patches
     /// named from it so far.
     pub selected_faces: Vec<u32>,
-    /// Where the top-down preview was last painted: the box-select surface (issue #123 tests
+    /// Where the 3D view was last painted: the box-select surface (issue #123 tests
     /// start their drags on its edges).
     pub preview_rect: Option<egui::Rect>,
     /// Issue #121: the shaded 3D view of the imported geometry (replaces the flat top-down
@@ -1518,7 +1518,10 @@ impl GeometryWorkspace {
         self.render_wrap_panel(ui);
 
         ui.separator();
-        ui.label("Drag a rectangle to box-select faces (top view); right-click to name them.");
+        ui.label(
+            "Drag to box-select faces, click to pick one (Ctrl adds); right-click to name them. \
+             Right-drag orbits, Shift-drag pans, the wheel zooms.",
+        );
         self.render_preview(ui);
         ui.label(format!(
             "{} face(s) selected",
@@ -1690,9 +1693,8 @@ impl GeometryWorkspace {
             let refit = self.viewer_synced.map(|k| k.0) != Some(self.mesh_revision);
             let mut input = crate::viewer::scene::MeshInput::from_triangle_mesh(mesh);
             if !self.patches.patches.is_empty() {
-                // Unnamed faces get the index after the last patch.
-                let unnamed = self.patches.patches.len() as u32;
-                let mut patch = vec![unnamed; mesh.triangles.len()];
+                // Faces not in any patch stay neutral.
+                let mut patch = vec![crate::viewer::NO_PATCH; mesh.triangles.len()];
                 for (i, p) in self.patches.patches.iter().enumerate() {
                     for &f in &p.face_indices {
                         if let Some(slot) = patch.get_mut(f as usize) {
@@ -1723,7 +1725,9 @@ impl GeometryWorkspace {
             self.viewer_selection = self.selected_faces.clone();
         }
         let width = ui.available_width();
-        let size = egui::vec2(width, (width * 0.62).clamp(300.0, 640.0));
+        // Fill the tab's remaining height (no scrolling the view out of sight), at least 300 pt.
+        let height = (width * 0.62).min(ui.available_height() - 24.0).max(300.0);
+        let size = egui::vec2(width, height);
         let mut name_clicked = false;
         let has_selection = !self.selected_faces.is_empty();
         let out = self
