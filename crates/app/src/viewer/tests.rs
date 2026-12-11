@@ -150,7 +150,7 @@ fn box_select_returns_the_reference_count() {
         .world_to_screen(Vec3::new(0.5, 1.1, 1.0), r)
         .unwrap();
     let region = Rect::from_two_pos(a, b);
-    v.select_in_screen_region(r, false, |p| region.contains(p));
+    v.select_in_screen_region(r, RegionOp::Replace, |p| region.contains(p));
     let input = cube();
     let expected: Vec<u32> = (0..12u32)
         .filter(|&t| {
@@ -171,7 +171,7 @@ fn box_select_returns_the_reference_count() {
         region.right_bottom(),
         region.left_bottom(),
     ];
-    v.select_in_screen_region(r, false, |p| overlay::lasso_contains(p, &poly));
+    v.select_in_screen_region(r, RegionOp::Replace, |p| overlay::lasso_contains(p, &poly));
     assert_eq!(v.selection(), expected);
 }
 
@@ -1103,4 +1103,117 @@ fn widget_gallery() {
         export::write_png(&path, &px, w, h).unwrap();
         eprintln!("wrote {}", path.display());
     }
+}
+
+/// Where a drag selects a box (Geometry turns "Drag selects a box" on): a plain drag replaces
+/// the selection, Ctrl+drag adds to it, Shift+drag removes from it, and a right drag rotates the
+/// view without touching the selection. Before, Shift- and Ctrl-drag panned and zoomed instead.
+#[test]
+fn box_select_modifiers_add_and_remove_and_right_drag_rotates() {
+    let ctx = egui::Context::default();
+    let mut v = Viewer::new();
+    v.set_mesh(cube(), true);
+    v.settings.drag_selects = true;
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0));
+    let mut time = 0.0;
+    let mut frame = |v: &mut Viewer, events: Vec<egui::Event>, modifiers: egui::Modifiers| {
+        time += 0.05;
+        ctx.begin_frame(egui::RawInput {
+            screen_rect: Some(screen),
+            events,
+            modifiers,
+            time: Some(time),
+            ..Default::default()
+        });
+        let mut out = None;
+        egui::CentralPanel::default().show(&ctx, |ui| {
+            out = Some(v.show(ui, None, Vec2::new(800.0, 600.0), &mut |_, _| {}));
+        });
+        let _ = ctx.end_frame();
+        out.unwrap()
+    };
+    let canvas = frame(&mut v, vec![], egui::Modifiers::NONE).response.rect;
+    v.camera.projection = Projection::Orthographic;
+    let pose = v.camera.standard_pose(StandardView::PosZ, v.aspect());
+    v.camera.set_pose(pose);
+    frame(&mut v, vec![], egui::Modifiers::NONE);
+    let at = |v: &Viewer, x: f32, y: f32| v.camera.world_to_screen(Vec3::new(x, y, 1.0), canvas);
+    let drag =
+        |v: &mut Viewer,
+         frame: &mut dyn FnMut(&mut Viewer, Vec<egui::Event>, egui::Modifiers) -> ViewerOutput,
+         button: PointerButton,
+         from: Pos2,
+         to: Pos2,
+         modifiers: egui::Modifiers| {
+            let press = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers,
+            };
+            frame(v, vec![egui::Event::PointerMoved(from)], modifiers);
+            frame(v, vec![press(from, true)], modifiers);
+            frame(
+                v,
+                vec![egui::Event::PointerMoved(from.lerp(to, 0.5))],
+                modifiers,
+            );
+            frame(v, vec![egui::Event::PointerMoved(to)], modifiers);
+            frame(v, vec![press(to, false)], modifiers);
+        };
+    // The faces whose centroids are left (x < 0.5) or right of the middle, seen from +Z.
+    let input = cube();
+    let centroid_x = |t: u32| {
+        input.triangles[t as usize]
+            .iter()
+            .map(|&i| input.positions[i as usize][0])
+            .sum::<f32>()
+            / 3.0
+    };
+    let left: Vec<u32> = (0..12u32).filter(|&t| centroid_x(t) < 0.5).collect();
+    let right: Vec<u32> = (0..12u32).filter(|&t| centroid_x(t) > 0.5).collect();
+    let all: Vec<u32> = (0..12u32).filter(|&t| centroid_x(t) != 0.5).collect();
+    let (l0, l1) = (at(&v, -0.1, -0.1).unwrap(), at(&v, 0.45, 1.1).unwrap());
+    let (r0, r1) = (at(&v, 0.55, -0.1).unwrap(), at(&v, 1.1, 1.1).unwrap());
+
+    drag(
+        &mut v,
+        &mut frame,
+        PointerButton::Primary,
+        l0,
+        l1,
+        egui::Modifiers::NONE,
+    );
+    assert_eq!(v.selection(), left, "a plain drag box-selects");
+    drag(
+        &mut v,
+        &mut frame,
+        PointerButton::Primary,
+        r0,
+        r1,
+        egui::Modifiers::COMMAND,
+    );
+    assert_eq!(v.selection(), all, "Ctrl+drag adds");
+    drag(
+        &mut v,
+        &mut frame,
+        PointerButton::Primary,
+        l0,
+        l1,
+        egui::Modifiers::SHIFT,
+    );
+    assert_eq!(v.selection(), right, "Shift+drag removes");
+
+    let before = v.camera.rotation;
+    let c = canvas.center();
+    drag(
+        &mut v,
+        &mut frame,
+        PointerButton::Secondary,
+        c,
+        c + Vec2::new(80.0, 40.0),
+        egui::Modifiers::NONE,
+    );
+    assert_ne!(v.camera.rotation, before, "a right drag rotates");
+    assert_eq!(v.selection(), right, "and leaves the selection alone");
 }

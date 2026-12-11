@@ -301,6 +301,28 @@ struct Pending {
     triangles: usize,
 }
 
+/// What a box or lasso drag does to the selection: a plain drag replaces it, Ctrl+drag adds to
+/// it and Shift+drag removes from it (decided by the modifiers held when the drag starts).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum RegionOp {
+    #[default]
+    Replace,
+    Add,
+    Remove,
+}
+
+impl RegionOp {
+    fn from_modifiers(m: egui::Modifiers) -> Self {
+        if m.command {
+            Self::Add
+        } else if m.shift {
+            Self::Remove
+        } else {
+            Self::Replace
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Gesture {
     None,
@@ -361,6 +383,8 @@ pub struct Viewer {
     pub unit_scale: f32,
     saved_views: Vec<(String, CameraPose)>,
     gesture: Gesture,
+    /// What the box or lasso drag in progress does to the selection.
+    region_op: RegionOp,
     lasso: Vec<Pos2>,
     last_interaction: f64,
     needs_fit: bool,
@@ -458,6 +482,7 @@ impl Viewer {
             unit_scale: 1.0,
             saved_views: Vec::new(),
             gesture: Gesture::None,
+            region_op: RegionOp::Replace,
             lasso: Vec::new(),
             last_interaction: -1.0,
             needs_fit: false,
@@ -1008,7 +1033,7 @@ impl Viewer {
     fn select_in_screen_region(
         &mut self,
         rect: Rect,
-        additive: bool,
+        op: RegionOp,
         contains: impl Fn(Pos2) -> bool + Sync,
     ) {
         let Some(mesh) = self.mesh.clone() else {
@@ -1042,7 +1067,31 @@ impl Viewer {
                 contains(s)
             })
             .collect();
-        self.select_where(additive, |i| flags[i]);
+        match op {
+            RegionOp::Replace => self.select_where(false, |i| flags[i]),
+            RegionOp::Add => self.select_where(true, |i| flags[i]),
+            RegionOp::Remove => {
+                self.selected
+                    .par_iter_mut()
+                    .zip(flags.par_iter())
+                    .for_each(|(s, f)| {
+                        if *f {
+                            *s = false;
+                        }
+                    });
+                self.selected_count = self.selected.par_iter().filter(|s| **s).count();
+                self.attrs_dirty = true;
+                self.events
+                    .push(ViewerEvent::SelectionChanged(self.selection()));
+            }
+        }
+    }
+
+    /// Whether a left drag selects a region (a box, or the lasso) rather than moving the view:
+    /// in the Box and Lasso pick modes, and where the screen turns "Drag selects a box" on.
+    fn drag_selects_region(&self) -> bool {
+        self.settings.drag_selects
+            || matches!(self.settings.pick_mode, PickMode::Box | PickMode::Lasso)
     }
 
     // ---- UI -----------------------------------------------------------------------------
@@ -1974,24 +2023,31 @@ impl Viewer {
             let primary = response.dragged_by(PointerButton::Primary);
             let middle = response.dragged_by(PointerButton::Middle);
             let secondary = response.dragged_by(PointerButton::Secondary);
+            // Where a left drag selects a region, every modifier goes to the selection
+            // (Ctrl adds, Shift removes), so the view moves with the other buttons and the
+            // wheel: right drag rotates, middle drag pans.
+            let region = self.drag_selects_region();
             self.gesture = if primary && self.gizmo_hit(origin, rect) {
                 Gesture::Gizmo
-            } else if secondary && self.settings.drag_selects {
-                // Left drag box-selects here, so the right button orbits.
-                Gesture::Orbit
+            } else if primary && region {
+                self.region_op = RegionOp::from_modifiers(modifiers);
+                if self.settings.pick_mode == PickMode::Lasso {
+                    self.lasso.clear();
+                    self.lasso.push(origin);
+                    Gesture::Lasso
+                } else {
+                    Gesture::Box(origin)
+                }
+            } else if secondary && region {
+                if self.mode_2d.is_some() {
+                    Gesture::Pan
+                } else {
+                    Gesture::Orbit
+                }
             } else if middle || secondary || (primary && modifiers.shift) {
                 Gesture::Pan
             } else if primary && modifiers.command {
                 Gesture::Zoom
-            } else if primary
-                && (self.settings.pick_mode == PickMode::Box
-                    || (self.settings.drag_selects && self.settings.pick_mode != PickMode::Lasso))
-            {
-                Gesture::Box(origin)
-            } else if primary && self.settings.pick_mode == PickMode::Lasso {
-                self.lasso.clear();
-                self.lasso.push(origin);
-                Gesture::Lasso
             } else if self.mode_2d.is_some() {
                 Gesture::Pan
             } else {
@@ -2025,16 +2081,12 @@ impl Viewer {
                 Gesture::Box(start) => {
                     if let Some(end) = hover.or(ui.input(|i| i.pointer.interact_pos())) {
                         let region = Rect::from_two_pos(start, end);
-                        self.select_in_screen_region(
-                            rect,
-                            modifiers.command || modifiers.shift,
-                            |p| region.contains(p),
-                        );
+                        self.select_in_screen_region(rect, self.region_op, |p| region.contains(p));
                     }
                 }
                 Gesture::Lasso => {
                     let poly = std::mem::take(&mut self.lasso);
-                    self.select_in_screen_region(rect, modifiers.command || modifiers.shift, |p| {
+                    self.select_in_screen_region(rect, self.region_op, |p| {
                         overlay::lasso_contains(p, &poly)
                     });
                 }
@@ -2803,6 +2855,8 @@ impl Viewer {
 
 pub const SHORTCUTS: &str = "Drag: rotate   Shift/middle drag: pan\n\
 Ctrl drag: zoom   Wheel: zoom to cursor\n\
+Box/lasso select: drag (Ctrl adds, Shift removes)\n\
+  then right drag rotates, middle drag pans\n\
 Double-click: rotate about point\n\
 F fit  Shift+F fit selection  I iso\n\
 X Y Z views (Shift: opposite)   P projection\n\

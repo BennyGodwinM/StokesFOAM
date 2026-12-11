@@ -1546,8 +1546,9 @@ impl GeometryWorkspace {
 
         ui.separator();
         ui.label(
-            "Drag to box-select faces, click to pick one (Ctrl adds); right-click to name them. \
-             Right-drag orbits, Shift-drag pans, the wheel zooms.",
+            "Drag to box-select faces (Ctrl+drag adds, Shift+drag removes), click to pick one \
+             (Ctrl+click adds or removes it); right-click to name them. Right-drag orbits, \
+             middle-drag pans, the wheel zooms.",
         );
         self.render_preview(ui);
         ui.label(format!(
