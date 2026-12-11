@@ -348,6 +348,12 @@ impl StubBackend {
     }
 }
 
+/// Whether `program` is a solver that iterates until its controlDict says stop: a classic
+/// `<name>Foam` solver, or OpenFOAM 11's modular `foamRun` / `foamMultiRun`.
+fn is_solver_program(program: &str) -> bool {
+    program.ends_with("Foam") || program == "foamRun" || program == "foamMultiRun"
+}
+
 /// Extracts the directory following a `-case` argument, if present. A `/mnt/<drive>/...` path
 /// (what the real runners pass, see `wsl2_bridge::windows_to_wsl_path`) is mapped back to the
 /// Windows folder WSL2's automount exposes it as, so the stub touches the same files a real
@@ -542,7 +548,7 @@ impl Backend for StubBackend {
             return None;
         }
         // TOR-04-vLvHbD1: a solver run in write-now mode keeps iterating until asked to stop.
-        if self.write_now_final_time.is_some() && self.current_program.ends_with("Foam") {
+        if self.write_now_final_time.is_some() && is_solver_program(&self.current_program) {
             if !self.honour_write_now() {
                 return None;
             }
@@ -601,6 +607,40 @@ mod tests {
                 distribution: "Ubuntu".to_string()
             })
         );
+    }
+
+    /// TOR-04-vLvHbD1: OpenFOAM 11's `foamRun` honours `stopAt writeNow;` like a `<name>Foam`
+    /// solver: it keeps iterating until asked, then writes the final time and exits 0. It used
+    /// to exit at once, so the OpenFOAM 11 final-write path was never exercised.
+    #[test]
+    fn test_foam_run_honours_write_now_like_a_classic_solver() {
+        assert!(is_solver_program("simpleFoam"));
+        assert!(is_solver_program("foamRun"));
+        assert!(is_solver_program("foamMultiRun"));
+        assert!(!is_solver_program("blockMesh"));
+        let case_dir = std::env::temp_dir().join(format!(
+            "stokesfoam-stub-foamrun-write-now-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(case_dir.join("system")).unwrap();
+        std::fs::write(case_dir.join("system/controlDict"), "stopAt endTime;\n").unwrap();
+        let mut backend = StubBackend::new().with_write_now_final_time("42");
+        let args = vec!["-case".to_string(), case_dir.display().to_string()];
+        backend.start("Ubuntu", "foamRun", &args).unwrap();
+        for _ in 0..5 {
+            assert_eq!(
+                backend.try_wait(),
+                None,
+                "keeps iterating until asked to stop"
+            );
+        }
+        std::fs::write(case_dir.join("system/controlDict"), "stopAt writeNow;\n").unwrap();
+        assert_eq!(backend.try_wait(), Some(Ok(0)));
+        assert!(
+            case_dir.join("42/U").is_file(),
+            "the final time was written"
+        );
+        let _ = std::fs::remove_dir_all(&case_dir);
     }
 
     #[test]
