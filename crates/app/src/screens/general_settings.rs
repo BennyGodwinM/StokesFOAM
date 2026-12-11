@@ -29,8 +29,8 @@ pub const GENERAL_PAGE_LABEL: &str = "General settings…";
 /// last 60 seconds of edits (TOR-08-jXiRL4l).
 pub const AUTOSAVE_MIN_SECONDS: u32 = 1;
 pub const AUTOSAVE_MAX_SECONDS: u32 = 60;
-/// What the interval is until the user sets one (what autosave always was, TOR-08-EV9wIAO).
-pub const AUTOSAVE_DEFAULT_SECONDS: u32 = 30;
+/// What the interval is until the user sets one: REL-01 sets the default at 60 seconds.
+pub const AUTOSAVE_DEFAULT_SECONDS: u32 = 60;
 
 /// The problem and the fix, shown next to the field (UX Baseline "Forms").
 pub const AUTOSAVE_ERROR: &str =

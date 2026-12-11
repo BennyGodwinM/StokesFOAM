@@ -8,9 +8,9 @@ Feature: 8.0 Reliability: Autosave, Crash Recovery, and Project Integrity
 # Autosave and Crash Recovery
 # --------------------------------------------------------------------------------------------------
 
-Scenario: [TOR-08-EV9wIAO] The application shall autosave the project silently roughly every 30 seconds with no interruption to the user
+Scenario: [TOR-08-EV9wIAO] The application shall autosave the project silently at the set interval (60 seconds by default, REL-01) with no interruption to the user
     Given the user is actively editing a case
-    When 30 seconds elapse
+    When 60 seconds elapse with the default interval
     Then an autosave should be written to disk
     And no modal, dialog, or UI freeze should occur as a result
 

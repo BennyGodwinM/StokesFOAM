@@ -2,7 +2,7 @@
 //! window-state persistence. Composes the Geometry Workspace (S-01) reference screen.
 //!
 //! Reliability (Epic l44GpCB): every edit is detected once per frame from a cheap fingerprint
-//! of the project state, pushed onto the undo stack, and saved; a 30-second autosave writes
+//! of the project state, pushed onto the undo stack, and saved; a 60-second (default) autosave writes
 //! rotating recovery segments. Both kinds of save are handed to one background writer thread,
 //! so the UI thread never serializes or writes a project file. An unclean shutdown is detected
 //! on relaunch and offered for recovery in a modal dialog drawn over whichever tab is active.
@@ -1202,7 +1202,7 @@ impl StokesFoamApp {
         // Issue #49 / TOR-06-euXu5ZG: the edit's fields, old and new, for the change history.
         self.record_state_edits(&before, &after);
         self.undo.push(before);
-        // TOR-08-YN7t1Kz: every edit is saved, not just autosave's 30-second tick. While a drag
+        // TOR-08-YN7t1Kz: every edit is saved, not just autosave's timed tick. While a drag
         // or a typed value is still going on, the save waits for the edit's history entry (one
         // per edit, written when it ends) so the saved project and its history agree after a
         // crash (issue #49 review); anything else is saved at once, after earlier entries.

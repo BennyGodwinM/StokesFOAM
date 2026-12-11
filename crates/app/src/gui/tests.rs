@@ -615,7 +615,7 @@ fn test_tor_08_ev9wiao_autosave_after_30s_writes_segment_off_ui_thread_with_no_m
     app.with_undo_snapshot(|app| app.geometry.domain.upstream_chords = 12.5);
     app.with_undo_snapshot(|app| app.case_setup.wizard.inlet_velocity_text = "30".to_string());
 
-    // When 30 seconds elapse (the injected clock: the last autosave was 30 s ago).
+    // When the autosave interval elapses (the injected clock: the last autosave was that long ago).
     app.last_autosave = Instant::now()
         .checked_sub(project_store::autosave::AUTOSAVE_INTERVAL)
         .unwrap();
@@ -652,7 +652,7 @@ fn test_tor_08_ev9wiao_autosave_after_30s_writes_segment_off_ui_thread_with_no_m
         "the write must have succeeded"
     );
 
-    // Not before the next 30 s: a following frame writes nothing new.
+    // Not before the next interval: a following frame writes nothing new.
     let stamp = project_store::autosave::load_stamped::<ProjectState>(&segment)
         .unwrap()
         .1;
@@ -940,7 +940,7 @@ fn test_tor_08_jxirl4l_recover_after_100_edits_loses_at_most_60s() {
 
 /// TOR-08-jXiRL4l with the project file gone: recovery comes from the autosave segments alone
 /// and equals the latest autosaved state — still within 60 s of the crash. The pending prompt
-/// also suspends autosave: a 30 s tick while it is open writes nothing (it would otherwise
+/// also suspends autosave: an autosave tick while it is open writes nothing (it would otherwise
 /// overwrite the recoverable state with an empty one).
 #[test]
 fn test_tor_08_jxirl4l_recover_from_autosave_alone_and_prompt_suspends_autosave() {
@@ -1000,10 +1000,10 @@ fn test_tor_08_lkkhbww_damaged_final_autosave_banner_names_what_was_lost() {
     app.last_autosave = start;
     // Edit, autosave tick, edit, autosave tick — the final tick is newest of all.
     app.with_undo_snapshot(|app| app.geometry.domain.upstream_chords = 11.0);
-    app.maybe_autosave_at(start + Duration::from_secs(30));
+    app.maybe_autosave_at(start + Duration::from_secs(60));
     app.with_undo_snapshot(|app| app.geometry.domain.upstream_chords = 12.0);
     let last_edit_state = app.current_project_state();
-    app.maybe_autosave_at(start + Duration::from_secs(60));
+    app.maybe_autosave_at(start + Duration::from_secs(120));
     let persisted = force_stop(app);
 
     // The final autosave segment is corrupted.
@@ -1525,7 +1525,7 @@ fn test_no_autosave_wakeups_while_the_recover_dialog_is_open() {
         "no wake-up scheduled while autosave is suspended"
     );
 
-    // Dialog closed: autosave runs (overdue) and the next one is scheduled ~30 s out.
+    // Dialog closed: autosave runs (overdue) and the next one is scheduled one interval out.
     app.geometry.recover_dialog_open = false;
     let output = frame(&ctx, &mut app, vec![]);
     let delay = repaint_delay(&output);
@@ -11088,7 +11088,7 @@ fn test_tor_08_uzi6vgm_autosave_follows_the_interval_set_in_settings_and_keeps_i
     app.maybe_autosave_at(t0 + Duration::from_secs(20));
     app.writer.flush();
     assert!(!segment.exists(), "not yet: the interval is 45 seconds");
-    // The window wakes for it at the set interval, not the 30 s default.
+    // The window wakes for it at the set interval, not the 60 s default.
     let mut settled = frame(&ctx, &mut app, vec![]);
     for _ in 0..4 {
         settled = frame(&ctx, &mut app, vec![]);
@@ -11113,6 +11113,8 @@ fn test_tor_08_uzi6vgm_autosave_follows_the_interval_set_in_settings_and_keeps_i
 #[test]
 fn test_tor_08_etznluv_a_bad_autosave_interval_is_refused_next_to_its_field() {
     let mut app = test_app();
+    // Given an autosave interval of 30 seconds (REL-01's default is 60).
+    app.general.saved.autosave_seconds = 30;
     let ctx = egui::Context::default();
     frame(&ctx, &mut app, vec![]);
     open_general_settings(&ctx, &mut app);

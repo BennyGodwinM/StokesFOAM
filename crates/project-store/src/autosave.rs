@@ -17,7 +17,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(30);
+/// REL-01: the default autosave interval is 60 seconds.
+pub const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(60);
 
 /// `true` once `AUTOSAVE_INTERVAL` has elapsed since `last`. A pure function so it is cheap to
 /// call every frame.
@@ -345,13 +346,14 @@ mod tests {
         dir
     }
 
-    /// TOR-08-EV9wIAO (interval half): exactly at (and past) the 30-second mark, not before.
+    /// TOR-08-EV9wIAO / REL-01 (interval half): exactly at (and past) the 60-second mark, not
+    /// before.
     #[test]
-    fn test_should_autosave_fires_at_30_seconds_not_before() {
+    fn test_should_autosave_fires_at_60_seconds_not_before() {
         let last = Instant::now();
-        assert!(!should_autosave(last, last + Duration::from_secs(29)));
-        assert!(should_autosave(last, last + Duration::from_secs(30)));
-        assert!(should_autosave(last, last + Duration::from_secs(31)));
+        assert!(!should_autosave(last, last + Duration::from_secs(59)));
+        assert!(should_autosave(last, last + Duration::from_secs(60)));
+        assert!(should_autosave(last, last + Duration::from_secs(61)));
     }
 
     /// The writer returns before the disk write happens (a held worker has written nothing),
