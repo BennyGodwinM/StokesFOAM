@@ -16,15 +16,16 @@ pub(super) const GO_TO_MESH_LABEL: &str = "Open Mesh Workspace (S-02)";
 impl StokesFoamApp {
     /// The case inputs of the case as it is on the screens now (the value a state comparison
     /// compares).
-    fn current_case_inputs(&self) -> std::io::Result<Value> {
+    pub(super) fn current_case_inputs(&self) -> std::io::Result<Value> {
         let (dir, name) = self.project_dir_and_name();
-        Snapshotter::new(&dir, &name).inputs(&self.current_project_state())
+        Snapshotter::open(&dir, &name)?.inputs(&self.current_project_state())
     }
 
     /// TOR-06-7j3FtMm / TOR-06-EA4pCRv: a suppression or roll-back (change `change_id`,
     /// described as `description`, done the way `how` says) has changed the case. The mesh is
     /// marked out of date if the case no longer equals the state it was built from, and the mark
     /// clears only if a state comparison finds 0 differences from that state.
+    #[allow(dead_code)]
     pub(super) fn note_case_changed(
         &mut self,
         change_id: u64,

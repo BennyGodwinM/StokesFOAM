@@ -13728,3 +13728,6 @@ fn test_issue_183_focus_lands_on_the_open_tab_after_a_confirmed_discard() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+// Epic czhzI0d: mesh currency (TOR-06-7j3FtMm / TOR-06-CGM1u0g / TOR-06-EA4pCRv).
+mod currency_tests;

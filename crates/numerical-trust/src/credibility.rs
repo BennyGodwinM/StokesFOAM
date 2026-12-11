@@ -498,7 +498,9 @@ pub(crate) mod tests {
             .any(|l| l.contains(OUT_OF_DATE_MESH_FLAG)));
 
         let detail = "change #4 (Domain upstream) was suppressed";
-        let flagged = record.clone().with_out_of_date_mesh(Some(detail.to_string()));
+        let flagged = record
+            .clone()
+            .with_out_of_date_mesh(Some(detail.to_string()));
         let lines = flagged.report_lines();
         assert_eq!(lines.len(), 6);
         assert_eq!(lines[1], format!("{OUT_OF_DATE_MESH_FLAG}: {detail}"));

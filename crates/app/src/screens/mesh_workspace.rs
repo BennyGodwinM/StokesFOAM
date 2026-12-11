@@ -1922,6 +1922,64 @@ pub(crate) mod tests {
         screen_frame(ctx, workspace, vec![pointer(pos, false)], now, project_dir)
     }
 
+    // ---- Epic czhzI0d: the mesh's basis ---------------------------------------------------
+
+    /// TOR-06-7j3FtMm / TOR-06-EA4pCRv: a successful mesh run takes the basis recorded when it
+    /// started and clears the out-of-date mark; a failed run changes neither.
+    #[test]
+    fn test_tor_06_ea4pcrv_a_fresh_successful_mesh_takes_its_basis_and_clears_the_mark() {
+        use crate::mesh_currency::{MeshBasis, OutOfDate};
+        let basis = MeshBasis::from_case_inputs(&serde_json::json!({
+            "geometry": { "domain": { "upstream_chords": 1.0 } },
+            "mesh_settings": {},
+        }));
+        let mark = OutOfDate::new(4, "Domain upstream (chords)");
+        let mut ws = workspace();
+        ws.out_of_date = Some(mark.clone());
+        ws.pending_basis = Some(basis.clone());
+
+        // A run whose mesher failed leaves the mark and takes no basis.
+        ws.finish_mesh(MeshRunOutcome {
+            stage_failed: Some(MeshStage::SnappyHexMesh),
+            ..MeshRunOutcome::default()
+        });
+        assert_eq!(ws.state, ScreenState::Error);
+        assert_eq!(ws.out_of_date, Some(mark.clone()));
+        assert_eq!(ws.built_from, None);
+        // So does one whose checkMesh reported nothing.
+        ws.finish_mesh(MeshRunOutcome::default());
+        assert_eq!(ws.out_of_date, Some(mark));
+        assert_eq!(ws.built_from, None);
+
+        // A cancelled run neither.
+        ws.finish_mesh(MeshRunOutcome {
+            cancelled: true,
+            ..MeshRunOutcome::default()
+        });
+        assert_eq!(ws.built_from, None);
+
+        // A run that meshed and checked takes the basis it started with, and clears the mark.
+        ws.finish_mesh(MeshRunOutcome {
+            checks: vec![QualityCheck {
+                name: "Skewness".to_string(),
+                value: 2.0,
+                value_text: "2".to_string(),
+                limit: "max 4".to_string(),
+                passed: true,
+                failed_cells: vec![],
+                failed_cells_problem: None,
+                advisory: None,
+                overridable_blocked: false,
+                problem: None,
+            }],
+            ..MeshRunOutcome::default()
+        });
+        assert_eq!(ws.state, ScreenState::Populated, "{:?}", ws.error);
+        assert_eq!(ws.out_of_date, None);
+        assert_eq!(ws.built_from, Some(basis));
+        assert_eq!(ws.pending_basis, None);
+    }
+
     // ---- TOR-02-yyvFKQN -----------------------------------------------------------------
 
     /// TOR-02-yyvFKQN: Given a geometry with named patches and a defined domain, When the user

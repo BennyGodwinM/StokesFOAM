@@ -3562,6 +3562,8 @@ impl StokesFoamApp {
     /// mesh out of date, naming change `change_id`, or clears the mark when a state comparison
     /// finds the case equal to the state the mesh was built from. The rule is in
     /// `mesh_currency`; `note_case_changed` (gui/currency.rs) takes the wording too.
+    // The history actions call this; until they are merged in, nothing does.
+    #[allow(dead_code)]
     pub(crate) fn note_case_changed_by_history(&mut self, change_id: u64, description: String) {
         self.note_case_changed(change_id, description, None);
     }
@@ -4201,8 +4203,6 @@ pub fn run(app_data: Option<std::path::PathBuf>) {
 }
 
 mod currency;
-#[cfg(test)]
-mod currency_tests;
 #[cfg(test)]
 mod tests;
 

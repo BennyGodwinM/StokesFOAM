@@ -148,7 +148,7 @@ pub fn relevant_inputs(case_inputs: &Value) -> Value {
 /// object keys in sorted order and numbers in their shortest exact form, so equal inputs always
 /// give equal text.
 fn fingerprint_of(relevant: &Value) -> String {
-    project_store::snapshots::content_hash(relevant.to_string().as_bytes())
+    project_store::snapshots::sha256_hex(relevant.to_string().as_bytes())
 }
 
 impl MeshBasis {
@@ -165,12 +165,7 @@ impl MeshBasis {
     /// other than what the mesh was built from. Empty means 0 differences.
     pub fn differences(&self, case_inputs: &Value) -> Vec<Difference> {
         let mut ops = Vec::new();
-        crate::case_snapshots::diff_ops(
-            "",
-            &self.inputs,
-            &relevant_inputs(case_inputs),
-            &mut ops,
-        );
+        crate::case_snapshots::diff_ops("", &self.inputs, &relevant_inputs(case_inputs), &mut ops);
         ops.into_iter()
             .map(|op| Difference { path: op.path })
             .collect()
@@ -187,7 +182,8 @@ impl MeshBasis {
 /// from. `Current` only for 0 differences, agreeing fingerprints and an intact basis.
 pub fn evaluate(case_inputs: &Value, basis: &MeshBasis) -> Currency {
     let differences = basis.differences(case_inputs);
-    let same_fingerprint = MeshBasis::from_case_inputs(case_inputs).fingerprint == basis.fingerprint;
+    let same_fingerprint =
+        MeshBasis::from_case_inputs(case_inputs).fingerprint == basis.fingerprint;
     if differences.is_empty() && same_fingerprint && basis.is_consistent() {
         Currency::Current
     } else {
@@ -380,6 +376,9 @@ mod tests {
         assert!(OutOfDate::new(5, "x")
             .notice_text()
             .contains("suppressed or rolled back"));
-        assert!(mark.with_how(HowChanged::RolledBack).notice_text().contains("rolled back"));
+        assert!(mark
+            .with_how(HowChanged::RolledBack)
+            .notice_text()
+            .contains("rolled back"));
     }
 }

@@ -321,7 +321,10 @@ pub fn progress_line(event: &run_control::sweep::SweepProgress) -> String {
 /// TOR-06-CGM1u0g: the refusal text when the project file `<dir>/<name>.stokesfoam.json` marks
 /// its mesh out of date (it names the change and the next action, exactly as the GUI's refused
 /// Run does); `None` when the mesh is current, or the project has no readable project file.
-pub fn out_of_date_mesh_refusal(project_dir: &std::path::Path, project_name: &str) -> Option<String> {
+pub fn out_of_date_mesh_refusal(
+    project_dir: &std::path::Path,
+    project_name: &str,
+) -> Option<String> {
     let path = project_dir.join(format!("{project_name}.stokesfoam.json"));
     let (state, _) =
         project_store::autosave::load_stamped::<crate::project_state::ProjectState>(&path).ok()?;
