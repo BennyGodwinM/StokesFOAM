@@ -5,9 +5,10 @@
 //! TOR-04-alxx3vv / TOR-04-J9U9MFT / TOR-04-TOXhzlQ / TOR-04-g5MAzhl / TOR-04-62vW5Nx /
 //! TOR-04-5XAwmFI.
 
+use crate::theme::Status;
 use crate::widgets::core_count::CoreCountField;
 use crate::widgets::error_banner::ErrorBanner;
-use crate::widgets::skippable::add_enabled_skippable;
+use crate::widgets::kit::{self, ButtonKind};
 use run_control::convergence::ConvergenceCriterion;
 use run_control::force_coeffs::MonitoredQuantity;
 use run_control::history::{RunHistory, RunRecord, RunSource, RunStatusRecord};
@@ -96,6 +97,8 @@ pub struct RunMonitoring {
     pub error: Option<ErrorBanner>,
     pub run_started_at: Option<std::time::Instant>,
     session: Option<RunSession>,
+    /// The case's `endTime`, read once per case folder for the summary strip's progress.
+    end_time_cache: Option<(PathBuf, Option<f64>)>,
     /// Plot point lists grown incrementally from the session's append-only samples, so the
     /// plots are not rebuilt from the whole history every frame (see `plot_series`).
     residual_series: run_control::plot_series::ResidualSeries,
@@ -144,6 +147,7 @@ impl Default for RunMonitoring {
             state: ScreenState::Empty,
             error: None,
             run_started_at: None,
+            end_time_cache: None,
             session: None,
             residual_series: Default::default(),
             force_series: Default::default(),
@@ -306,6 +310,7 @@ impl RunMonitoring {
                 self.force_series.clear();
                 self.error = None;
                 self.run_started_at = Some(std::time::Instant::now());
+                self.end_time_cache = None;
                 self.state = ScreenState::Loading;
             }
             Err(e) => {
@@ -604,18 +609,35 @@ impl RunMonitoring {
 impl RunMonitoring {
     /// TOR-04-62vW5Nx: the Empty state's text and its one action.
     pub fn render_empty_state(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
-        ui.label(EMPTY_STATE_TEXT);
-        add_enabled_skippable(ui, enabled, egui::Button::new(RUN_BUTTON))
+        kit::field_tag(ui, "Solver");
+        ui.label(
+            crate::theme::font::semibold(ui.ctx(), EMPTY_STATE_TEXT)
+                .size(crate::theme::type_scale::SUBHEAD),
+        );
+        caption(
+            ui,
+            "Run starts the solver on the written case; residuals and force coefficients are \
+             plotted here as it iterates.",
+        );
+        ui.add_space(crate::theme::space::S);
+        let run = kit::skippable_button(ui, ButtonKind::Primary, RUN_BUTTON, enabled);
+        ui.add_space(crate::theme::space::L);
+        run
     }
 
     /// UX Baseline "Progress feedback": the progress indicator is shown at once; Cancel (which
     /// stops the run) appears once the start has taken `CANCEL_AFTER`. Returns whether Cancel
     /// was clicked. `elapsed` comes from the caller's (injectable) clock.
     pub fn render_loading_state(ui: &mut egui::Ui, elapsed: Duration) -> bool {
-        ui.label("Starting solver…");
-        ui.spinner();
+        ui.horizontal(|ui| {
+            kit::spinner(ui, 18.0);
+            ui.label(crate::theme::font::semibold(ui.ctx(), "Starting solver…"));
+        });
+        ui.add_space(crate::theme::space::XS);
+        kit::progress_bar(ui, None, "Starting solver");
+        ui.add_space(crate::theme::space::S);
         if elapsed >= CANCEL_AFTER {
-            ui.button("Cancel").clicked()
+            kit::secondary_button(ui, "Cancel").clicked()
         } else {
             false
         }
@@ -628,7 +650,9 @@ impl RunMonitoring {
     /// focus.
     pub fn render_run_settings(&mut self, ui: &mut egui::Ui) -> RunSettingsAction {
         let mut action = RunSettingsAction::default();
-        ui.label("Run settings");
+        kit::field_tag(ui, "Before you run");
+        ui.label(crate::theme::font::semibold(ui.ctx(), "Run settings"));
+        ui.add_space(crate::theme::space::XXS);
         ui.horizontal(|ui| {
             self.cores.ui(ui, "Core count", run_core_count_field_id());
             crate::help::field_help(ui, crate::hid!("run.cores"));
@@ -689,7 +713,12 @@ impl RunMonitoring {
                     let label = crate::help::label_with_info(ui, caption, help);
                     ui.horizontal(|ui| {
                         let response = ui
-                            .add(egui::TextEdit::singleline(text).id(convergence_field_id(field)))
+                            .add(
+                                egui::TextEdit::singleline(text)
+                                    .id(convergence_field_id(field))
+                                    .font(egui::TextStyle::Monospace)
+                                    .desired_width(120.0),
+                            )
                             .labelled_by(label.id);
                         if focus == Some(field) {
                             response.request_focus();
@@ -703,7 +732,7 @@ impl RunMonitoring {
                     ui.end_row();
                 }
             });
-            if ui.button("Apply").clicked() {
+            if kit::secondary_button(ui, "Apply").clicked() {
                 action.apply_convergence_clicked = true;
             }
         }
@@ -726,14 +755,7 @@ impl RunMonitoring {
                 self.run_message = None;
             }
         }
-        ui.horizontal(|ui| {
-            ui.label(self.status_text());
-            // Issue #84 / UX Baseline "Progress feedback": a decompose or reconstruct stage
-            // shows a progress indicator; Stop (below) cancels it.
-            if self.stage_text().is_some() {
-                ui.spinner();
-            }
-        });
+        self.render_summary_strip(ui);
         if let Some(note) = self
             .session
             .as_ref()
@@ -744,17 +766,22 @@ impl RunMonitoring {
         // Issue #101 review: a stopped process that could not be confirmed ended keeps Run and
         // Resume off in every state, with the reason; the way back is explicit.
         let unconfirmed = self.process_unconfirmed() && !self.is_running();
-        match self.run_status() {
+        ui.add_space(crate::theme::space::S);
+        ui.horizontal(|ui| match self.run_status() {
             Some(RunStatus::Running) => {
                 // Issue #101: Stop is not offered again while the solver is already stopping.
-                let stop =
-                    add_enabled_skippable(ui, !self.is_stopping(), egui::Button::new(STOP_BUTTON));
+                let stop = kit::skippable_button(
+                    ui,
+                    ButtonKind::Secondary,
+                    STOP_BUTTON,
+                    !self.is_stopping(),
+                );
                 if stop.clicked() {
                     action.stop_clicked = true;
                 }
                 // Issue #101 review: a stop can take up to 40 s; it can be cut short.
                 if self.can_kill_now() {
-                    let kill_now = ui.button(KILL_NOW_BUTTON);
+                    let kill_now = kit::destructive_button(ui, KILL_NOW_BUTTON);
                     // #169 review (#177 rule): Stop disables itself once pressed; a keyboard
                     // user's focus moves on to Kill now instead of being lost.
                     crate::widgets::skippable::hand_focus_to(&stop, &kill_now);
@@ -764,19 +791,21 @@ impl RunMonitoring {
                 }
             }
             Some(RunStatus::Stopped) => {
-                if add_enabled_skippable(ui, !unconfirmed, egui::Button::new(RESUME_BUTTON))
+                if kit::skippable_button(ui, ButtonKind::Primary, RESUME_BUTTON, !unconfirmed)
                     .clicked()
                 {
                     action.run_clicked = true;
                 }
             }
             _ => {
-                if add_enabled_skippable(ui, !unconfirmed, egui::Button::new(RUN_BUTTON)).clicked()
+                if kit::skippable_button(ui, ButtonKind::Primary, RUN_BUTTON, !unconfirmed)
+                    .clicked()
                 {
                     action.run_clicked = true;
                 }
             }
-        }
+        });
+        ui.add_space(crate::theme::space::M);
 
         let (residual_series, force_series) = (&mut self.residual_series, &mut self.force_series);
         if let Some(session) = &self.session {
@@ -786,35 +815,189 @@ impl RunMonitoring {
             residual_series.clear();
             force_series.clear();
         }
+        let visuals = ui.visuals().clone();
+
+        // Residuals span decades, so they are plotted on a log10 axis (ticks read 1e-3 ...).
+        kit::field_tag(ui, "Residuals · log scale");
+        let residuals = self.residual_series.drawn();
+        let has_residuals = residuals.iter().any(|(_, p)| !p.is_empty());
         egui_plot::Plot::new("residual_plot")
             .height(220.0)
-            .y_axis_label("Residual")
             .x_axis_label("Iteration")
+            .allow_scroll(false)
+            .show_x(has_residuals)
+            .show_y(has_residuals)
+            .y_axis_formatter(|mark, _range| format!("1e{}", mark.value.round() as i64))
+            .y_grid_spacer(egui_plot::uniform_grid_spacer(|_| [1.0, 1.0, 1.0]))
+            .label_formatter(|name, point| {
+                if name.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "{name}\niteration {:.0}\n{:.3e}",
+                        point.x,
+                        10f64.powf(point.y)
+                    )
+                }
+            })
+            .legend(egui_plot::Legend::default().position(egui_plot::Corner::RightTop))
             .show(ui, |plot_ui| {
-                for (field, points) in self.residual_series.drawn() {
-                    plot_ui.line(
-                        egui_plot::Line::new(egui_plot::PlotPoints::from(points)).name(field),
-                    );
+                for (i, (field, points)) in residuals.into_iter().enumerate() {
+                    let logged: Vec<[f64; 2]> = points
+                        .into_iter()
+                        .filter(|[_, y]| *y > 0.0)
+                        .map(|[x, y]| [x, y.log10()])
+                        .collect();
+                    plot_ui.line(series_line(&visuals, i, field, logged));
                 }
             });
+        ui.add_space(crate::theme::space::M);
 
-        ui.label("Force coefficients");
+        kit::field_tag(ui, "Force coefficients");
         if self.force_coeff_samples().is_empty() {
-            ui.label(FORCE_COEFFS_EMPTY_TEXT);
+            // No plot (and no crosshair over an empty axis) until there is data to read.
+            let tk = crate::theme::tokens_for(ui.visuals());
+            egui::Frame::none()
+                .stroke(egui::Stroke::new(
+                    1.0_f32,
+                    crate::theme::color32(tk.hairline),
+                ))
+                .rounding(egui::Rounding::same(crate::theme::radius::LG))
+                .inner_margin(egui::Margin::symmetric(
+                    crate::theme::space::M,
+                    crate::theme::space::XL,
+                ))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            egui::RichText::new(FORCE_COEFFS_EMPTY_TEXT)
+                                .color(crate::theme::color32(tk.mid)),
+                        );
+                    });
+                });
+        } else {
+            egui_plot::Plot::new("force_coeffs_plot")
+                .height(220.0)
+                .x_axis_label("Iteration")
+                .allow_scroll(false)
+                .label_formatter(|name, point| {
+                    if name.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{name}\niteration {:.0}\n{:.4}", point.x, point.y)
+                    }
+                })
+                .legend(egui_plot::Legend::default().position(egui_plot::Corner::RightTop))
+                .show(ui, |plot_ui| {
+                    for (i, (label, points)) in self.force_series.drawn().into_iter().enumerate() {
+                        plot_ui.line(series_line(&visuals, i, label, points));
+                    }
+                });
         }
-        egui_plot::Plot::new("force_coeffs_plot")
-            .height(220.0)
-            .y_axis_label("Coefficient")
-            .x_axis_label("Iteration")
-            .show(ui, |plot_ui| {
-                for (label, points) in self.force_series.drawn() {
-                    plot_ui.line(
-                        egui_plot::Line::new(egui_plot::PlotPoints::from(points)).name(label),
-                    );
-                }
-            });
+        ui.add_space(crate::theme::space::S);
 
         action
+    }
+
+    /// The summary strip above the plots: the status chip and status line, then the run's key
+    /// figures (the iteration in amber: the screen's one key number), and progress towards the
+    /// case's end time.
+    fn render_summary_strip(&mut self, ui: &mut egui::Ui) {
+        let tk = crate::theme::tokens_for(ui.visuals());
+        let iteration = self.samples().last().map(|s| s.iteration);
+        let end_time = self.end_time();
+        let status = self.run_status();
+        let (chip_status, chip_text) = match status {
+            Some(RunStatus::Running) if self.is_stopping() => (Status::Warn, "Stopping"),
+            Some(RunStatus::Running) => (Status::Info, "Running"),
+            Some(RunStatus::Converged) => (Status::Ok, "Converged"),
+            Some(RunStatus::Finished) => (Status::Warn, "Not converged"),
+            Some(RunStatus::Stopped) => (Status::Warn, "Stopped"),
+            Some(RunStatus::Failed) => (Status::Error, "Failed"),
+            None => (Status::Info, "Idle"),
+        };
+        let latest_residual = self.samples().last().and_then(|s| {
+            s.fields
+                .values()
+                .copied()
+                .fold(None, |m: Option<f64>, v| Some(m.map_or(v, |m| m.max(v))))
+        });
+        let elapsed = match (status, self.run_started_at) {
+            (Some(RunStatus::Running), Some(started)) => {
+                let secs = started.elapsed().as_secs();
+                Some(format!("{}:{:02}", secs / 60, secs % 60))
+            }
+            _ => None,
+        };
+        egui::Frame::none()
+            .stroke(egui::Stroke::new(
+                1.0_f32,
+                crate::theme::color32(tk.hairline),
+            ))
+            .rounding(egui::Rounding::same(crate::theme::radius::LG))
+            .inner_margin(egui::Margin::same(crate::theme::space::M))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    kit::status_chip(ui, chip_status, chip_text);
+                    ui.label(self.status_text());
+                    // Issue #84 / UX Baseline "Progress feedback": a decompose or reconstruct
+                    // stage shows a progress indicator; Stop (below) cancels it.
+                    if self.stage_text().is_some() || self.is_stopping() {
+                        kit::spinner(ui, 16.0);
+                    }
+                });
+                ui.add_space(crate::theme::space::S);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = crate::theme::space::XL;
+                    kit::stat(
+                        ui,
+                        "Iteration",
+                        &iteration.map_or("—".to_string(), |i| i.to_string()),
+                        true,
+                    );
+                    kit::stat(
+                        ui,
+                        "End time",
+                        &end_time.map_or("—".to_string(), |t| format!("{t}")),
+                        false,
+                    );
+                    kit::stat(
+                        ui,
+                        "Max residual",
+                        &latest_residual.map_or("—".to_string(), |r| format!("{r:.2e}")),
+                        false,
+                    );
+                    // A steady solver (simpleFoam) has no time step, so no Courant number.
+                    kit::stat(ui, "Courant", "— (steady)", false);
+                    if let Some(elapsed) = &elapsed {
+                        kit::stat(ui, "Elapsed", elapsed, false);
+                    }
+                });
+                if let (Some(i), Some(end)) = (iteration, end_time) {
+                    if end > 0.0 {
+                        ui.add_space(crate::theme::space::S);
+                        let fraction = (i as f64 / end).clamp(0.0, 1.0) as f32;
+                        let label = format!("Iteration {i} of {end}");
+                        ui.horizontal(|ui| {
+                            kit::progress_bar(ui, Some(fraction), &label);
+                            caption(ui, format!("{:.0}% of the end time", fraction * 100.0));
+                        });
+                    }
+                }
+            });
+    }
+
+    /// The case's `endTime` (system/controlDict), read once per case folder.
+    fn end_time(&mut self) -> Option<f64> {
+        if self.end_time_cache.as_ref().map(|(dir, _)| dir) != Some(&self.case_dir) {
+            let value = std::fs::read_to_string(self.case_dir.join("system").join("controlDict"))
+                .ok()
+                .and_then(|text| parse_end_time(&text));
+            self.end_time_cache = Some((self.case_dir.clone(), value));
+        }
+        self.end_time_cache.as_ref().and_then(|(_, v)| *v)
     }
 
     /// TOR-04-5XAwmFI / TOR-08-HqCeiax: the Run History table, shown on every state but
@@ -825,8 +1008,12 @@ impl RunMonitoring {
     /// unlocked run's Delete asks for confirmation first (`render_delete_confirm`).
     pub fn render_run_history(&mut self, ui: &mut egui::Ui) -> HistoryAction {
         let mut action = HistoryAction::default();
-        ui.separator();
-        ui.label("Run History");
+        ui.add_space(crate::theme::space::S);
+        kit::hairline(ui);
+        ui.add_space(crate::theme::space::S);
+        kit::field_tag(ui, "Past runs");
+        ui.label(crate::theme::font::semibold(ui.ctx(), "Run History"));
+        ui.add_space(crate::theme::space::XXS);
         if let Some(banner) = self.history_message.clone() {
             if let Some(refused) = &self.history_refused_action {
                 ui.colored_label(ui.visuals().error_fg_color, refused);
@@ -841,26 +1028,45 @@ impl RunMonitoring {
             }
         }
         if self.history.records.is_empty() {
-            ui.label("No runs recorded yet.");
+            caption(ui, "No runs recorded yet.");
             return action;
         }
         let mut clicked: Option<(usize, RowControl)> = None;
+        let tk = crate::theme::tokens_for(ui.visuals());
         egui::Grid::new("run_history_table")
             .striped(false)
+            .spacing([crate::theme::space::L, crate::theme::space::XXS])
             .show(ui, |ui| {
-                for heading in ["Run ID", "Started", "Status", "Source", "", "", ""] {
-                    ui.label(heading);
+                for heading in ["Run ID", "Started", "Status", "Source"] {
+                    ui.label(crate::theme::font::label_tag(
+                        heading,
+                        crate::theme::color32(tk.mid),
+                    ));
                 }
+                ui.label("");
                 ui.end_row();
                 for (i, record) in self.history.records.iter().enumerate() {
-                    if crate::widgets::selectable::selectable_label(ui, false, &record.id)
-                        .on_hover_text("Open this run's solver log")
-                        .clicked()
+                    if crate::widgets::selectable::selectable_label(
+                        ui,
+                        false,
+                        crate::theme::font::mono(record.id.as_str()),
+                    )
+                    .on_hover_text("Open this run's solver log")
+                    .clicked()
                     {
                         clicked = Some((i, RowControl::OpenLog));
                     }
-                    ui.label(&record.started_at);
-                    ui.label(record.status.label());
+                    ui.label(
+                        crate::theme::font::mono(record.started_at.as_str())
+                            .color(crate::theme::color32(tk.mid)),
+                    );
+                    let status = match record.status {
+                        RunStatusRecord::Running => Status::Info,
+                        RunStatusRecord::Converged => Status::Ok,
+                        RunStatusRecord::Finished | RunStatusRecord::Stopped => Status::Warn,
+                        RunStatusRecord::Failed => Status::Error,
+                    };
+                    kit::status_chip(ui, status, record.status.label());
                     match &record.source {
                         RunSource::Interactive => {
                             ui.label("Interactive");
@@ -870,28 +1076,38 @@ impl RunMonitoring {
                                 .on_hover_text(format!("Sweep: {script}"));
                         }
                     }
-                    let lock_label = if record.locked { "Unlock" } else { "Lock" };
-                    if ui
-                        .push_id(("run_lock", i), |ui| ui.button(lock_label))
-                        .inner
-                        .clicked()
-                    {
-                        clicked = Some((i, RowControl::ToggleLock));
-                    }
-                    if ui
-                        .push_id(("run_rerun", i), |ui| ui.button("Re-run"))
-                        .inner
-                        .clicked()
-                    {
-                        clicked = Some((i, RowControl::Rerun));
-                    }
-                    if ui
-                        .push_id(("run_delete", i), |ui| ui.button("Delete"))
-                        .inner
-                        .clicked()
-                    {
-                        clicked = Some((i, RowControl::Delete));
-                    }
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = crate::theme::space::XXS;
+                        let lock_label = if record.locked { "Unlock" } else { "Lock" };
+                        let lock_icon = if record.locked {
+                            None
+                        } else {
+                            Some(crate::icons::Icon::Lock)
+                        };
+                        if ui
+                            .push_id(("run_lock", i), |ui| {
+                                kit::button(ui, ButtonKind::Tertiary, lock_icon, lock_label, true)
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            clicked = Some((i, RowControl::ToggleLock));
+                        }
+                        if ui
+                            .push_id(("run_rerun", i), |ui| kit::tertiary_button(ui, "Re-run"))
+                            .inner
+                            .clicked()
+                        {
+                            clicked = Some((i, RowControl::Rerun));
+                        }
+                        if ui
+                            .push_id(("run_delete", i), |ui| kit::tertiary_button(ui, "Delete"))
+                            .inner
+                            .clicked()
+                        {
+                            clicked = Some((i, RowControl::Delete));
+                        }
+                    });
                     ui.end_row();
                 }
             });
@@ -1022,9 +1238,11 @@ impl RunMonitoring {
             ui.label(format!(
                 "Delete {id} from the Run History? This cannot be undone."
             ));
+            ui.add_space(crate::theme::space::M);
             ui.horizontal(|ui| {
-                cancel = Some(ui.button("Cancel"));
-                delete = Some(ui.button("Delete run"));
+                // The safe option first, and the default (it takes the initial focus).
+                cancel = Some(kit::secondary_button(ui, "Cancel"));
+                delete = Some(kit::destructive_button(ui, "Delete run"));
             });
         });
         let (Some(cancel), Some(delete)) = (cancel, delete) else {
@@ -1048,6 +1266,49 @@ impl RunMonitoring {
             }
         }
     }
+}
+
+/// A caption: small text in the muted colour.
+fn caption(ui: &mut egui::Ui, text: impl Into<String>) {
+    let mid = crate::theme::color32(crate::theme::tokens_for(ui.visuals()).mid);
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(text)
+                .size(crate::theme::type_scale::CAPTION)
+                .color(mid),
+        )
+        .wrap(),
+    );
+}
+
+/// Plot series `i` in the brand categorical order; past the fifth colour the order repeats
+/// dashed, so no two series look the same.
+fn series_line(
+    visuals: &egui::Visuals,
+    i: usize,
+    name: &str,
+    points: Vec<[f64; 2]>,
+) -> egui_plot::Line {
+    let line = egui_plot::Line::new(egui_plot::PlotPoints::from(points))
+        .name(name)
+        .color(crate::theme::series_color(visuals, i))
+        .width(1.5_f32);
+    if i >= crate::theme::SERIES_DARK.len() {
+        line.style(egui_plot::LineStyle::dashed_dense())
+    } else {
+        line
+    }
+}
+
+/// The `endTime` entry of a controlDict, if it is a plain number.
+fn parse_end_time(control_dict: &str) -> Option<f64> {
+    control_dict.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix("endTime")?;
+        if !rest.starts_with(char::is_whitespace) {
+            return None;
+        }
+        rest.trim().trim_end_matches(';').trim().parse::<f64>().ok()
+    })
 }
 
 /// TOR-08-HqCeiax: the Delete confirmation's title.
