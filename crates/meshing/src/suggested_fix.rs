@@ -214,7 +214,7 @@ mod tests {
         let (points, faces, owner, neighbour) = fixtures::block_row_topology(n);
         PolyTopology {
             points,
-            faces,
+            faces: post_processing::poly_mesh::FaceList::from_rows(faces),
             owner,
             neighbour,
         }

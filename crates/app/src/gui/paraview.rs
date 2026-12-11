@@ -378,7 +378,7 @@ pub(super) fn prepare(
             )
         })?;
         let faces = paraview_bridge::vtk_legacy::faces_of_cells(
-            &topo.faces,
+            topo.faces.iter(),
             &topo.owner,
             &topo.neighbour,
             cells,
