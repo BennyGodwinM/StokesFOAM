@@ -12,6 +12,10 @@ This chapter walks a complete project: the problem, hand estimates, the run, the
 **Scope: read this first.** StokesFOAM builds a case from an STL body placed in a flow domain box (Geometry, Mesh, Case Setup). A backward-facing step is a *channel* with an inlet, an outlet, walls and a two-dimensional (one cell thick) mesh made by `blockMesh`. The Geometry Workspace cannot produce that. So in this chapter StokesFOAM does the parts it can do for a case you bring from OpenFOAM: it **runs** the case headless, **records** the run in the project's Run History, **opens the results** in Post-Processing, and **audits** the result in History & Trust. Importing an existing OpenFOAM case folder into a project (requirement PRJ-06, whose acceptance example is the motorBike tutorial) and a 2D convergence study are **Planned**; where this chapter needs them it says so and does the arithmetic by hand.
 :::
 
+::: note
+**Status tags.** `VERIFIED` marks a number taken from a repository verification document or test. `ARITHMETIC` marks a number computed here from stated inputs, with every step shown. `ILLUSTRATIVE` marks a value that does not come from a StokesFOAM run. Units are SI, with US customary in parentheses for key quantities.
+:::
+
 ## Objectives
 
 By the end of this chapter you will be able to:
@@ -43,11 +47,16 @@ Two different geometries are in play, and mixing them up is the commonest mistak
 | | OpenFOAM `pitzDaily` tutorial | Driver and Seegmiller experiment |
 |---|---|---|
 | Origin | Pitz and Daily combustion rig [@pitz1983] | NASA Ames wind tunnel [@driver1985] |
-| Step height $H$ | 25.4 mm | 12.7 mm (0.5 in) |
+| Step height $H$ | 25.4 mm (1.0 in) | 12.7 mm (0.5 in) |
 | Expansion ratio (outlet height / inlet height) | $(25.4 + 25.4)/25.4 = 2.0$ | 9/8 = 1.125 (step-to-exit-height ratio 1:9) |
-| Reference speed | 10 m/s (tutorial inlet value) | 44.2 m/s, measured just before the step |
+| Reference speed | 10 m/s (32.8 ft/s), tutorial inlet value | 44.2 m/s (145 ft/s), measured immediately before the step |
 | Fluid | kinematic viscosity $10^{-5}$ m²/s (tutorial value) | air |
 | Reported reattachment | none in the tutorial | $x_R/H = 6.26$ [@nasa-tmr-bfs] |
+
+: Tutorial geometry against the Driver and Seegmiller experiment {#tbl:bfs-geom}
+
+*Source: [@pitz1983; @driver1985; @nasa-tmr-bfs]; the tutorial column is recalled from the OpenFOAM tutorial files and must be checked against your copy. $U = 44.2$ m/s = 145 ft/s; $H = 12.7$ mm = 0.5 in.*
+
 
 ::: note
 The published reattachment length **belongs to the second column**. The tutorial geometry has an expansion ratio of 2.0, not 1.125. A reattachment length from the tutorial geometry cannot be tested against 6.26 for the same reason a lift coefficient of a wing cannot be tested against a different wing's. Section 6 shows how to build the experiment's geometry as a variation, and what the comparison then means.
@@ -57,15 +66,51 @@ The published reattachment length **belongs to the second column**. The tutorial
 
 **Reynolds number.** Based on the step height of the tutorial,
 
+::: example
+**CALC 32.1** · Step-height Reynolds number, tutorial `ARITHMETIC`
+
+Definition:
+
 $$
-Re_H = \frac{U H}{\nu} = \frac{10 \times 0.0254}{1\times10^{-5}} = 25\,400 .
+Re_H = \frac{U H}{\nu}
 $$
+
+Substitute $U = 10$ m/s, $H = 0.0254$ m, $\nu = 10^{-5}$ m²/s:
+
+$$
+Re_H = \frac{10\times0.0254}{1\times10^{-5}}
+$$
+
+Result:
+
+$$
+Re_H = 25\,400
+$$
+
+*Assumption: tutorial values as shipped with OpenFOAM; check your copy's `0/U` and `constant/transportProperties`.*
+:::
+
 
 For the experiment, with $\nu = 1.5\times10^{-5}$ m²/s (the StokesFOAM wizard default for air at 20 °C),
 
+::: example
+**CALC 32.2** · Step-height Reynolds number, experiment `ARITHMETIC`
+
+Substitute $U = 44.2$ m/s (145 ft/s), $H = 0.0127$ m (0.5 in), $\nu = 1.5\times10^{-5}$ m²/s:
+
 $$
-Re_H = \frac{44.2 \times 0.0127}{1.5\times10^{-5}} = 37\,423 ,
+Re_H = \frac{44.2\times0.0127}{1.5\times10^{-5}}
 $$
+
+Result:
+
+$$
+Re_H = 37\,423
+$$
+
+*Source: $U$ and $H$ from [@driver1985] via [@nasa-tmr-bfs]. Assumption: $\nu$ is the wizard default for air at 20 °C.*
+:::
+
 
 which agrees with the value of about 37,500 that wall-modelled LES papers quote for this experiment. Both flows are fully turbulent; both need a turbulence model.
 
@@ -81,18 +126,65 @@ $$
 
 (These are the formulas of design note 60. The 0.07 × chord default for $\ell$ [@versteeg2007] applies to cases written by the wizard; a tutorial case brings its own values.) With $U = 10$ m/s and $I = 5\%$:
 
+::: example
+**CALC 32.3** · Inlet turbulent kinetic energy `ARITHMETIC`
+
+Definition, $I = 0.05$, $U = 10$ m/s:
+
 $$
-k = 1.5\,(10 \times 0.05)^2 = 1.5 \times 0.25 = 0.375\ \text{m}^2/\text{s}^2 .
+k = 1.5\,(U I)^2
 $$
+
+Substitute:
+
+$$
+k = 1.5\,(10\times0.05)^2 = 1.5\times0.25
+$$
+
+Result:
+
+$$
+k = 0.375\ \text{m}^2/\text{s}^2
+$$
+
+*Formulas: $k = \tfrac32 (UI)^2$, $\varepsilon = C_\mu^{3/4}k^{3/2}/\ell$, $\omega = \sqrt{k}/(C_\mu^{1/4}\ell)$, $C_\mu = 0.09$ (design note 60). Assumption: $I = 5\,\%$.*
+:::
+
 
 Open `0/k` in the tutorial case and see what intensity its inlet value implies; the check is one line of arithmetic and it tells you whether the tutorial is a 5 % inlet.
 
 **Wall-function first cell.** Planning the near-wall mesh uses the same calculator as the Mesh Workspace (y-plus calculator, flat-plate skin friction $C_f = 0.026\,Re^{-1/7}$). For a lower-wall development length $L = 0.2$ m, $\rho = 1$ (kinematic units), $\nu = 10^{-5}$ m²/s, $U = 10$ m/s:
 
+::: example
+**CALC 32.4** · Wall distance for $y^+ = 30$, tutorial `ARITHMETIC`
+
+Reynolds number, $L = 0.2$ m:
+
 $$
-Re_L = \frac{10 \times 0.2}{10^{-5}} = 2.0\times10^{5}, \quad
-C_f = 0.026\,(2\times10^5)^{-1/7} = 4.55\times10^{-3},
+Re_L = \frac{10\times0.2}{10^{-5}} = 2.0\times10^{5}
 $$
+
+Skin friction:
+
+$$
+C_f = 0.026\,(2\times10^5)^{-1/7} = 4.55\times10^{-3}
+$$
+
+Friction velocity:
+
+$$
+u_\tau = 10\sqrt{4.55\times10^{-3}/2} = 0.477\ \text{m/s}
+$$
+
+Wall distance:
+
+$$
+y = \frac{30\times10^{-5}}{0.477} = 0.63\ \text{mm}\ (0.025\ \text{in})
+$$
+
+*Source: correlation of the Mesh screen y-plus calculator. Assumption: $L = 0.2$ m development length. Result is a first-cell-centre distance.*
+:::
+
 
 $$
 u_\tau = U\sqrt{C_f/2} = 10\sqrt{2.273\times10^{-3}} = 0.477\ \text{m/s}, \quad
@@ -174,6 +266,11 @@ The repository's real-solver gate ran the unmodified tutorials on both OpenFOAM 
 | v2406 | `incompressible/simpleFoam/pitzDaily` | 12,225 | 281 | 0 |
 | 11 | `incompressibleFluid/pitzDailySteady` | 12,225 | 287 | 0 |
 
+: Repository-recorded real headless runs of the tutorial {#tbl:bfs-repo}
+
+*Source: `crates/app/tests/real_headless_pitzdaily.rs` and the Epic 5VCJdAl handoff. Status: `VERIFIED`.*
+
+
 So you should expect 12,225 cells, a run that ends in a few hundred iterations (not thousands), a log that ends with `End`, and fields identical to a hand run. If your cell count differs, your tutorial has been edited. If your iteration count is within a few percent of 281 or 287 that is normal; it depends on the installation's patch level.
 
 ::: tip
@@ -237,10 +334,36 @@ The experiment's geometry and flow: step height 12.7 mm, inlet channel height $8
 
 Planning arithmetic for that case, with $\nu = 1.5\times10^{-5}$ m²/s, $\rho = 1.225$ kg/m³ and a lower-wall development length of 0.5 m (the same calculator inputs as section 1.3):
 
+::: example
+**CALC 32.5** · Wall distance for $y^+ = 30$, experiment `ARITHMETIC`
+
+Reynolds number, $L = 0.5$ m:
+
 $$
-Re_L = \frac{44.2 \times 0.5}{1.5\times10^{-5}} = 1.47\times10^{6}, \quad
-C_f = 3.42\times10^{-3}, \quad u_\tau = 1.83\ \text{m/s},
+Re_L = \frac{44.2\times0.5}{1.5\times10^{-5}} = 1.47\times10^{6}
 $$
+
+Skin friction:
+
+$$
+C_f = 3.42\times10^{-3}
+$$
+
+Friction velocity:
+
+$$
+u_\tau = 1.83\ \text{m/s}
+$$
+
+Wall distance:
+
+$$
+y = \frac{30\times1.5\times10^{-5}}{1.83} = 0.25\ \text{mm}\ (0.010\ \text{in})
+$$
+
+*Assumption: $L = 0.5$ m development length.*
+:::
+
 
 $$
 y(y^+=30) = \frac{30 \times 1.5\times10^{-5}}{1.83} = 0.25\ \text{mm}.
@@ -250,7 +373,7 @@ So the experiment's mesh needs a first cell centre of about a quarter of a milli
 
 ### 6.2 How to read the result
 
-Extract $x_R$ from the sign change of wall shear stress on the lower wall downstream of the step. In StokesFOAM you can see the wall shear field coloured on the boundary and read single values at picked points; locating a zero crossing to better than a cell width is easier with OpenFOAM's own `wallShearStress` function run in WSL and a plot of the streamwise component.
+Extract $x_R$ from the sign change of wall shear stress on the lower wall downstream of the step. In StokesFOAM you can see the wall shear field coloured on the boundary and read single values at picked points; locating a zero crossing to better than a cell width is more direct with OpenFOAM's own `wallShearStress` function run in WSL and a plot of the streamwise component.
 
 What a standard two-equation RANS model does here is well known qualitatively: with a $k$–$\varepsilon$ model and wall functions the recirculation bubble is typically shorter than the experiment by a margin that depends on the model and the mesh. Quote your own number against 6.26 and report the *difference*, with the mesh-convergence uncertainty of section 7 next to it. If the difference is smaller than the GCI, you cannot say the model is right; you can say the discretization is not the explanation. If it is larger than the GCI, the discrepancy is model error plus whatever the comparison lacks (inlet profile, spanwise effects: the experiment has finite aspect ratio, the case is two-dimensional).
 
@@ -279,70 +402,210 @@ The arithmetic below uses the published worked example in Celik et al. (2008), T
 | 2 (medium) | 8,000 | 5.972 |
 | 3 (coarse) | 4,500 | 5.863 |
 
+: Three-mesh dataset used for the GCI arithmetic {#tbl:bfs-gci-data}
+
+*Source: [@celik2008] Table 1, first column. Status: `VERIFIED` against the paper by the repository test; `ILLUSTRATIVE` for this case, because it is not a StokesFOAM run.*
+
+
 ### 7.3 Step-by-step arithmetic
 
 **Representative cell size**, 2D: $h = N^{-1/2}$.
 
+::: example
+**CALC 32.6** · GCI step 1: representative cell size (2D) `ARITHMETIC`
+
+Definition:
+
 $$
-h_1 = 18000^{-1/2} = 0.0074536,\quad
-h_2 = 8000^{-1/2} = 0.0111803,\quad
-h_3 = 4500^{-1/2} = 0.0149071 .
+h = N^{-1/2}
 $$
+
+Fine mesh, $N_1 = 18000$:
+
+$$
+h_1 = 18000^{-1/2} = 0.0074536
+$$
+
+Medium mesh, $N_2 = 8000$:
+
+$$
+h_2 = 8000^{-1/2} = 0.0111803
+$$
+
+Coarse mesh, $N_3 = 4500$:
+
+$$
+h_3 = 4500^{-1/2} = 0.0149071
+$$
+
+*Source: [@celik2008] Table 1, first column; arithmetic reproduced in the repository test of the application's GCI code (`VERIFIED` against the published 2.2 %). Not a pitzDaily result.*
+:::
+
 
 **Refinement ratios** (from *measured* cell counts, as the application does, because snappyHexMesh and blockMesh never give exactly the requested ratio):
 
+::: example
+**CALC 32.7** · GCI step 2: refinement ratios `ARITHMETIC`
+
+Medium over fine:
+
 $$
-r_{21} = h_2/h_1 = 1.5000, \qquad r_{32} = h_3/h_2 = 1.3333 .
+r_{21} = h_2/h_1 = 1.5000
 $$
+
+Coarse over medium:
+
+$$
+r_{32} = h_3/h_2 = 1.3333
+$$
+
+*Source: [@celik2008] Table 1, first column; arithmetic reproduced in the repository test of the application's GCI code (`VERIFIED` against the published 2.2 %). Not a pitzDaily result.*
+:::
+
 
 **Differences**:
 
+::: example
+**CALC 32.8** · GCI step 3: solution differences `ARITHMETIC`
+
+Medium minus fine:
+
 $$
-\varepsilon_{21} = \phi_2 - \phi_1 = 5.972 - 6.063 = -0.091, \qquad
-\varepsilon_{32} = \phi_3 - \phi_2 = 5.863 - 5.972 = -0.109 .
+\varepsilon_{21} = 5.972 - 6.063 = -0.091
 $$
+
+Coarse minus medium:
+
+$$
+\varepsilon_{32} = 5.863 - 5.972 = -0.109
+$$
+
+*Source: [@celik2008] Table 1, first column; arithmetic reproduced in the repository test of the application's GCI code (`VERIFIED` against the published 2.2 %). Not a pitzDaily result.*
+:::
+
 
 Both are negative and $|\varepsilon_{32}| > |\varepsilon_{21}|$: monotonic convergence (no oscillation).
 
 **Apparent order $p$.** Solve by fixed-point iteration
 
+::: example
+**CALC 32.9** · GCI step 4: apparent order `ARITHMETIC`
+
+Fixed-point equation:
+
 $$
-p = \frac{1}{\ln r_{21}}\left|\ln\left|\frac{\varepsilon_{32}}{\varepsilon_{21}}\right| + q(p)\right|, \qquad
-q(p) = \ln\frac{r_{21}^{p} - s}{r_{32}^{p} - s}, \quad s = \operatorname{sign}\frac{\varepsilon_{32}}{\varepsilon_{21}} = +1 .
+p = \frac{1}{\ln r_{21}}\left|\ln\left|\frac{\varepsilon_{32}}{\varepsilon_{21}}\right| + q(p)\right|
 $$
+
+Correction term, $s = \operatorname{sign}(\varepsilon_{32}/\varepsilon_{21}) = +1$:
+
+$$
+q(p) = \ln\frac{r_{21}^{p} - s}{r_{32}^{p} - s}
+$$
+
+*Source: [@celik2008] Table 1, first column; arithmetic reproduced in the repository test of the application's GCI code (`VERIFIED` against the published 2.2 %). Not a pitzDaily result.*
+:::
+
 
 Start from $q = 0$: $p_0 = |\ln(0.109/0.091)|/\ln 1.5 = 0.1801/0.4055 = 0.445$. Iterating gives $p = 1.534$ after the loop converges (to $10^{-12}$ in the application's code). The method is nominally second-order; an observed 1.5 means some part of the discretization (upwind convection, near-wall treatment) is behaving first-order-ish.
 
 **Extrapolated value**:
 
+::: example
+**CALC 32.10** · GCI step 5: extrapolated value `ARITHMETIC`
+
+Definition:
+
 $$
 \phi_{\text{ext}} = \frac{r_{21}^{p}\,\phi_1 - \phi_2}{r_{21}^{p} - 1}
-= \frac{1.5^{1.534}\times 6.063 - 5.972}{1.5^{1.534} - 1}
-= 6.1685 .
 $$
+
+Substitute $p = 1.534$:
+
+$$
+\phi_{\text{ext}} = \frac{1.5^{1.534}\times 6.063 - 5.972}{1.5^{1.534} - 1}
+$$
+
+Result:
+
+$$
+\phi_{\text{ext}} = 6.1685
+$$
+
+*Source: [@celik2008] Table 1, first column; arithmetic reproduced in the repository test of the application's GCI code (`VERIFIED` against the published 2.2 %). Not a pitzDaily result.*
+:::
+
 
 **Errors**:
 
+::: example
+**CALC 32.11** · GCI step 6: approximate and extrapolated error `ARITHMETIC`
+
+Approximate relative error:
+
 $$
-e_a^{21} = \left|\frac{\phi_1 - \phi_2}{\phi_1}\right| = \frac{0.091}{6.063} = 1.50\%, \qquad
-e_{\text{ext}}^{21} = \left|\frac{\phi_{\text{ext}} - \phi_1}{\phi_{\text{ext}}}\right| = 1.71\% .
+e_a^{21} = \left|\frac{\phi_1 - \phi_2}{\phi_1}\right| = \frac{0.091}{6.063} = 1.50\%
 $$
+
+Extrapolated relative error:
+
+$$
+e_{\text{ext}}^{21} = \left|\frac{\phi_{\text{ext}} - \phi_1}{\phi_{\text{ext}}}\right| = 1.71\%
+$$
+
+*Source: [@celik2008] Table 1, first column; arithmetic reproduced in the repository test of the application's GCI code (`VERIFIED` against the published 2.2 %). Not a pitzDaily result.*
+:::
+
 
 **Grid Convergence Index** with the safety factor $F_s = 1.25$ for three meshes:
 
+::: example
+**CALC 32.12** · GCI step 7: Grid Convergence Index `ARITHMETIC`
+
+Definition, $F_s = 1.25$:
+
 $$
 \mathrm{GCI}_{\text{fine}}^{21} = \frac{F_s\,e_a^{21}}{r_{21}^{p} - 1}
-= \frac{1.25 \times 0.01501}{1.5^{1.534} - 1}
-= 2.17\% .
 $$
+
+Substitute:
+
+$$
+\mathrm{GCI}_{\text{fine}}^{21} = \frac{1.25\times0.01501}{1.5^{1.534} - 1}
+$$
+
+Result:
+
+$$
+\mathrm{GCI}_{\text{fine}}^{21} = 2.17\%
+$$
+
+*Source: [@celik2008] Table 1, first column; arithmetic reproduced in the repository test of the application's GCI code (`VERIFIED` against the published 2.2 %). Not a pitzDaily result.*
+:::
+
 
 (The paper prints 2.2 %; 2.17 % is the unrounded value of the same arithmetic.) The same formula on the medium–coarse pair gives $\mathrm{GCI}^{32} = 4.11\%$.
 
 **Asymptotic-range check.** If the solutions are in the asymptotic range,
 
+::: example
+**CALC 32.13** · GCI step 8: asymptotic-range check `ARITHMETIC`
+
+Condition:
+
 $$
-\frac{\mathrm{GCI}^{32}}{r_{21}^{p}\,\mathrm{GCI}^{21}} \approx 1 .
+\frac{\mathrm{GCI}^{32}}{r_{21}^{p}\,\mathrm{GCI}^{21}} \approx 1
 $$
+
+Evaluate, $\mathrm{GCI}^{32} = 4.11\%$:
+
+$$
+\frac{4.11}{1.5^{1.534}\times2.17} = 1.015
+$$
+
+*Source: [@celik2008] Table 1, first column; arithmetic reproduced in the repository test of the application's GCI code (`VERIFIED` against the published 2.2 %). Not a pitzDaily result.*
+:::
+
 
 Here $4.11\% / (1.5^{1.534} \times 2.17\%) = 1.015$. The application accepts a ratio within ±10 % of 1 and shows the band next to the result, so this passes.
 
@@ -364,6 +627,11 @@ Your own three meshes need cell counts. Scaling every block's cell counts in `bl
 | 2 (medium) | 1 | 12,225 |
 | 1 (fine) | 1.5 | about $12225 \times 2.25 = 27\,500$ |
 
+: Planned cell counts for three pitzDaily meshes {#tbl:bfs-mesh-plan}
+
+*Source: $12{,}225\times$ scale$^2$. Status: `ARITHMETIC`; use the counts from `mesh.log`.*
+
+
 Use the *actual* cell counts reported by `checkMesh` in each `mesh.log`, not these estimates, in the formulas above. Run the three cases as one sweep by giving each its own base case (three sweep files, one `base_case` each), or one after the other.
 
 ## 8. The credibility record
@@ -380,6 +648,9 @@ Click **View Credibility Record** (the button then reads "Hide Credibility Recor
 | Iterative convergence | Done | The selected run's status is Converged. |
 | Code verification basis | Choose "Roache grid convergence data set" if your GCI code path is what you want to cite | Library entry: data source "Celik et al. 2008, J. Fluids Eng. 130(7) 078001, Table 1", tolerance "1% on the GCI and the observed order (MSH-39)". |
 | Validation basis | Not Done (leave at **None**) | No library entry exists for the step flow, and the application will not invent one. |
+
+: Credibility record state for this chapter {#tbl:bfs-cred}
+
 
 ::: warning
 A record that says "Validation basis: Not Done" is not a failure of the tool. It is the tool declining to certify what you have not done. Do not choose a library entry only to make the record green; the entry's tolerance is stated on screen and a reviewer will read it.
