@@ -14408,3 +14408,68 @@ fn test_holding_a_workflow_tab_down_keeps_colour_factors_in_range() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Help > About also names ParaView's licence and that it is the user's own installation started
+/// as a separate program (View > Open in ParaView), without clipping at the minimum window.
+#[test]
+fn test_about_names_paraview_licence_and_no_endorsement() {
+    let mut app = test_app();
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut app, vec![]);
+    let output = open_about(&ctx, &mut app);
+    for line in super::ABOUT_PARAVIEW_NOTICE {
+        assert!(
+            painted(&output, line),
+            "{line:?} in {:?}",
+            text_list(&output)
+        );
+    }
+    assert!(super::ABOUT_PARAVIEW_NOTICE[0].contains("BSD 3-Clause"));
+    assert!(super::ABOUT_PARAVIEW_NOTICE[1].contains("Kitware"));
+    let mut problems = Vec::new();
+    probe_clipping(
+        &ctx,
+        &mut app,
+        "About",
+        super::ABOUT_PARAVIEW_NOTICE[1],
+        &mut problems,
+    );
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// The palette's Reset Layout is View > Reset Layout: it asks the workspace for its full reset
+/// (every stage, hidden panels shown, detached windows docked), not only the Geometry dock.
+#[test]
+fn test_palette_reset_layout_is_the_workspace_reset() {
+    let mut app = test_app();
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut app, vec![]);
+    app.workspace.hidden.push("Log".to_string());
+    app.run_palette_command(chrome::Command::ResetLayout);
+    assert!(app.workspace.actions.contains(&workspace::Action::Reset));
+    frame(&ctx, &mut app, vec![]);
+    assert!(app.workspace.hidden.is_empty(), "the hidden panel is back");
+}
+
+/// The palette offers Open in ParaView (with its shortcut) where there is something to open,
+/// and ParaView Settings everywhere.
+#[test]
+fn test_palette_offers_paraview_commands() {
+    let mut app = test_app();
+    let find = |app: &StokesFoamApp, label: &str| {
+        app.palette_entries()
+            .into_iter()
+            .find(|e| e.label == label)
+            .unwrap_or_else(|| panic!("{label:?} is not in the palette"))
+    };
+    app.active_tab = 0;
+    assert!(
+        !find(&app, "Open in ParaView").enabled,
+        "nothing to open on Geometry"
+    );
+    assert!(find(&app, "ParaView Settings…").enabled);
+    app.active_tab = 4;
+    let open = find(&app, "Open in ParaView");
+    assert!(open.enabled);
+    assert_eq!(open.shortcut, "Ctrl+Shift+O");
+}

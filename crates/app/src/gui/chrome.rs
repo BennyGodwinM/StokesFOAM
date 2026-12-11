@@ -392,6 +392,8 @@ pub(super) enum Command {
     Undo,
     Redo,
     ResetLayout,
+    OpenInParaView,
+    ParaViewSettings,
     About,
 }
 

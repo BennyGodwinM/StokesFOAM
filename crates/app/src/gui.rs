@@ -3357,6 +3357,10 @@ impl StokesFoamApp {
                     for line in ABOUT_OPENFOAM_NOTICE {
                         ui.add(egui::Label::new(line).wrap());
                     }
+                    ui.add_space(crate::theme::space::XS);
+                    for line in ABOUT_PARAVIEW_NOTICE {
+                        ui.add(egui::Label::new(line).wrap());
+                    }
                     ui.add_space(crate::theme::space::S);
                     let close = crate::widgets::kit::primary_button(ui, "Close");
                     if first_frame {
@@ -3529,6 +3533,15 @@ const ABOUT_OPENFOAM_NOTICE: [&str; 4] = [
      StokesFOAM.",
     "StokesFOAM is not approved or endorsed by OpenCFD Ltd or by the OpenFOAM Foundation.",
     "OpenFOAM® is a registered trademark of OpenCFD Ltd.",
+];
+
+/// What the About dialog says about ParaView (View > Open in ParaView): it is the user's own
+/// installation, started as a separate program, under its own licence, and not endorsed.
+const ABOUT_PARAVIEW_NOTICE: [&str; 2] = [
+    "Open in ParaView starts your own ParaView installation as a separate program; ParaView is \
+     licensed under the BSD 3-Clause License and is not part of StokesFOAM.",
+    "StokesFOAM is not approved or endorsed by Kitware, Inc. ParaView is a trademark of \
+     Kitware, Inc.",
 ];
 
 /// TOR-01-x9cOO3y: the single page heading shown in the central panel for a given workflow-bar
@@ -3888,6 +3901,20 @@ impl StokesFoamApp {
             true,
         );
         add(
+            Command::OpenInParaView,
+            paraview::OPEN_MENU_TEXT,
+            "Ctrl+Shift+O",
+            Icon::Export,
+            matches!(self.active_tab, 1 | 3 | 4),
+        );
+        add(
+            Command::ParaViewSettings,
+            paraview::SETTINGS_MENU_TEXT,
+            "",
+            Icon::Settings,
+            true,
+        );
+        add(
             Command::ResetLayout,
             RESET_LAYOUT_MENU_TEXT,
             "",
@@ -3911,7 +3938,10 @@ impl StokesFoamApp {
             Command::Stop => self.stop_command(),
             Command::Undo => self.do_undo(),
             Command::Redo => self.do_redo(),
-            Command::ResetLayout => self.dock_state = default_dock_layout(),
+            // The same reset as View > Reset Layout: every stage, detached windows docked.
+            Command::ResetLayout => self.workspace.actions.push(workspace::Action::Reset),
+            Command::OpenInParaView => self.paraview_open_command(),
+            Command::ParaViewSettings => self.paraview.settings.open_screen(None),
             Command::About => self.show_about = true,
         }
     }
