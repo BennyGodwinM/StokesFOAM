@@ -142,6 +142,190 @@ pub fn open_edge_loops(mesh: &TriangleMesh) -> Vec<OpenEdgeLoop> {
     loops
 }
 
+/// GEO-06: the full watertight report — open-edge loops, non-manifold edges (shared by more
+/// than two triangles) and self-intersecting triangle pairs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WatertightReport {
+    pub open_edge_loops: usize,
+    pub non_manifold_edges: usize,
+    pub self_intersections: usize,
+}
+
+/// GEO-06: runs every watertight check on `mesh`.
+pub fn watertight_report(mesh: &TriangleMesh) -> WatertightReport {
+    WatertightReport {
+        open_edge_loops: open_edge_loops(mesh).len(),
+        non_manifold_edges: non_manifold_edges(mesh),
+        self_intersections: self_intersecting_pairs(mesh),
+    }
+}
+
+/// GEO-06: edges shared by more than two triangles.
+pub fn non_manifold_edges(mesh: &TriangleMesh) -> usize {
+    let mut edge_count: HashMap<(u32, u32), u32> = HashMap::new();
+    for tri in &mesh.triangles {
+        for i in 0..3 {
+            *edge_count
+                .entry(edge_key(tri[i], tri[(i + 1) % 3]))
+                .or_insert(0) += 1;
+        }
+    }
+    edge_count.values().filter(|&&c| c > 2).count()
+}
+
+type V3 = [f64; 3];
+
+fn sub(a: V3, b: V3) -> V3 {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn cross(a: V3, b: V3) -> V3 {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+fn dot(a: V3, b: V3) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// Whether two triangles overlap with positive depth along every separating-axis candidate
+/// (both normals, the nine edge-pair crosses, and — for coplanar triangles — the in-plane edge
+/// normals). Triangles that only touch (zero depth, within `eps`) do not count.
+fn triangles_intersect(t: [V3; 3], u: [V3; 3], eps: f64) -> bool {
+    let et = [sub(t[1], t[0]), sub(t[2], t[1]), sub(t[0], t[2])];
+    let eu = [sub(u[1], u[0]), sub(u[2], u[1]), sub(u[0], u[2])];
+    let nt = cross(et[0], et[1]);
+    let nu = cross(eu[0], eu[1]);
+    let mut axes = vec![nt, nu];
+    for a in et {
+        for b in eu {
+            axes.push(cross(a, b));
+        }
+    }
+    for e in et {
+        axes.push(cross(nt, e));
+    }
+    for e in eu {
+        axes.push(cross(nu, e));
+    }
+    for axis in axes {
+        let len = dot(axis, axis).sqrt();
+        if len < 1e-30 {
+            continue;
+        }
+        let axis = [axis[0] / len, axis[1] / len, axis[2] / len];
+        let (mut t_min, mut t_max) = (f64::MAX, f64::MIN);
+        for p in t {
+            let d = dot(p, axis);
+            t_min = t_min.min(d);
+            t_max = t_max.max(d);
+        }
+        let (mut u_min, mut u_max) = (f64::MAX, f64::MIN);
+        for p in u {
+            let d = dot(p, axis);
+            u_min = u_min.min(d);
+            u_max = u_max.max(d);
+        }
+        if t_max <= u_min + eps || u_max <= t_min + eps {
+            return false;
+        }
+    }
+    true
+}
+
+/// GEO-06: pairs of triangles that pass through each other. Triangles sharing a vertex are
+/// neighbours and are not compared. Candidate pairs come from a uniform grid over the
+/// triangles' bounding boxes, so the cost grows with the triangle count, not its square.
+pub fn self_intersecting_pairs(mesh: &TriangleMesh) -> usize {
+    let n = mesh.triangles.len();
+    if n < 2 {
+        return 0;
+    }
+    let point = |i: u32| {
+        let v = mesh.vertices[i as usize];
+        [f64::from(v[0]), f64::from(v[1]), f64::from(v[2])]
+    };
+    let tris: Vec<[V3; 3]> = mesh
+        .triangles
+        .iter()
+        .map(|t| [point(t[0]), point(t[1]), point(t[2])])
+        .collect();
+    let boxes: Vec<(V3, V3)> = tris
+        .iter()
+        .map(|t| {
+            let mut lo = t[0];
+            let mut hi = t[0];
+            for p in &t[1..] {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(p[k]);
+                    hi[k] = hi[k].max(p[k]);
+                }
+            }
+            (lo, hi)
+        })
+        .collect();
+    let (mut lo, mut hi) = boxes[0];
+    for (a, b) in &boxes {
+        for k in 0..3 {
+            lo[k] = lo[k].min(a[k]);
+            hi[k] = hi[k].max(b[k]);
+        }
+    }
+    let extent = (0..3).map(|k| hi[k] - lo[k]).fold(0.0_f64, f64::max);
+    if extent <= 0.0 {
+        return 0;
+    }
+    let eps = extent * 1e-9;
+    // About one triangle per cell on average, capped so the grid stays small.
+    let per_axis = (n as f64).cbrt().ceil().clamp(1.0, 256.0);
+    let cell = extent / per_axis;
+    let index =
+        |x: f64, k: usize| (((x - lo[k]) / cell).floor().max(0.0) as i64).min(per_axis as i64 - 1);
+    let mut grid: HashMap<[i64; 3], Vec<usize>> = HashMap::new();
+    for (i, (a, b)) in boxes.iter().enumerate() {
+        let (i0, i1) = (
+            [index(a[0], 0), index(a[1], 1), index(a[2], 2)],
+            [index(b[0], 0), index(b[1], 1), index(b[2], 2)],
+        );
+        for x in i0[0]..=i1[0] {
+            for y in i0[1]..=i1[1] {
+                for z in i0[2]..=i1[2] {
+                    grid.entry([x, y, z]).or_default().push(i);
+                }
+            }
+        }
+    }
+    let mut count = 0;
+    for (key, members) in &grid {
+        for (m, &i) in members.iter().enumerate() {
+            for &j in &members[m + 1..] {
+                let (a, b) = (&boxes[i], &boxes[j]);
+                if (0..3).any(|k| a.1[k] < b.0[k] || b.1[k] < a.0[k]) {
+                    continue;
+                }
+                // Count each pair once: in the cell holding the low corner of the box overlap.
+                let corner = [
+                    index(a.0[0].max(b.0[0]), 0),
+                    index(a.0[1].max(b.0[1]), 1),
+                    index(a.0[2].max(b.0[2]), 2),
+                ];
+                if corner != *key {
+                    continue;
+                }
+                let (ti, tj) = (mesh.triangles[i], mesh.triangles[j]);
+                if ti.iter().any(|v| tj.contains(v)) {
+                    continue;
+                }
+                if triangles_intersect(tris[i], tris[j], eps) {
+                    count += 1;
+                }
+            }
+        }
+    }
+    count
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,5 +430,107 @@ mod tests {
                 loop_
             );
         }
+    }
+
+    /// GEO-06: a closed cube has no open edges, no non-manifold edges and no
+    /// self-intersections; a second cube pushed into it adds intersecting pairs; a fin glued
+    /// onto one edge makes it non-manifold.
+    #[test]
+    fn test_geo_06_non_manifold_and_self_intersection_report() {
+        fn cube(offset: [f32; 3], base: u32) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+            let v: Vec<[f32; 3]> = (0..8)
+                .map(|i| {
+                    [
+                        offset[0] + (i & 1) as f32,
+                        offset[1] + ((i >> 1) & 1) as f32,
+                        offset[2] + ((i >> 2) & 1) as f32,
+                    ]
+                })
+                .collect();
+            let quads = [
+                [0, 2, 3, 1],
+                [4, 5, 7, 6],
+                [0, 1, 5, 4],
+                [2, 6, 7, 3],
+                [0, 4, 6, 2],
+                [1, 3, 7, 5],
+            ];
+            let mut t = Vec::new();
+            for q in quads {
+                t.push([base + q[0], base + q[1], base + q[2]]);
+                t.push([base + q[0], base + q[2], base + q[3]]);
+            }
+            (v, t)
+        }
+        let (v, t) = cube([0.0; 3], 0);
+        let one = TriangleMesh {
+            vertices: v.clone(),
+            triangles: t.clone(),
+        };
+        assert_eq!(watertight_report(&one), WatertightReport::default());
+
+        let (v2, t2) = cube([0.5, 0.5, 0.5], 8);
+        let two = TriangleMesh {
+            vertices: [v.clone(), v2].concat(),
+            triangles: [t.clone(), t2].concat(),
+        };
+        let report = watertight_report(&two);
+        assert_eq!(report.open_edge_loops, 0);
+        assert_eq!(report.non_manifold_edges, 0);
+        assert!(report.self_intersections > 0, "{report:?}");
+
+        // Two separate cubes that only touch face to face do not intersect.
+        let (v3, t3) = cube([1.0, 0.0, 0.0], 8);
+        let touching = TriangleMesh {
+            vertices: [v.clone(), v3].concat(),
+            triangles: [t.clone(), t3].concat(),
+        };
+        assert_eq!(self_intersecting_pairs(&touching), 0);
+
+        // A fin on edge 0-1 (a third triangle on that edge).
+        let mut fin = one.clone();
+        fin.vertices.push([0.5, -1.0, 0.0]);
+        fin.triangles.push([0, 1, 8]);
+        assert_eq!(non_manifold_edges(&fin), 1);
+    }
+
+    /// GEO-06.2: a clean UV sphere (about 80,000 triangles) reports zero of everything, and
+    /// the self-intersection search stays fast.
+    #[test]
+    fn test_geo_06_clean_sphere_reports_nothing() {
+        let (rings, segments) = (200u32, 200u32);
+        let mut vertices = vec![[0.0f32, 0.0, 1.0]];
+        for r in 1..rings {
+            let theta = std::f32::consts::PI * r as f32 / rings as f32;
+            for s in 0..segments {
+                let phi = 2.0 * std::f32::consts::PI * s as f32 / segments as f32;
+                vertices.push([
+                    theta.sin() * phi.cos(),
+                    theta.sin() * phi.sin(),
+                    theta.cos(),
+                ]);
+            }
+        }
+        vertices.push([0.0, 0.0, -1.0]);
+        let south = vertices.len() as u32 - 1;
+        let at = |r: u32, s: u32| 1 + (r - 1) * segments + s % segments;
+        let mut triangles = Vec::new();
+        for s in 0..segments {
+            triangles.push([0, at(1, s), at(1, s + 1)]);
+            triangles.push([south, at(rings - 1, s + 1), at(rings - 1, s)]);
+        }
+        for r in 1..rings - 1 {
+            for s in 0..segments {
+                triangles.push([at(r, s), at(r + 1, s), at(r + 1, s + 1)]);
+                triangles.push([at(r, s), at(r + 1, s + 1), at(r, s + 1)]);
+            }
+        }
+        let mesh = TriangleMesh {
+            vertices,
+            triangles,
+        };
+        let started = std::time::Instant::now();
+        assert_eq!(watertight_report(&mesh), WatertightReport::default());
+        assert!(started.elapsed() < std::time::Duration::from_secs(20));
     }
 }
