@@ -38,6 +38,10 @@ castellatedMeshControls
     nCellsBetweenLevels 3;
     features
     (
+        {
+            file "geometry.eMesh";
+            level 6;
+        }
     );
     refinementSurfaces
     {

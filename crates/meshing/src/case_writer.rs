@@ -1210,6 +1210,8 @@ mod tests {
             "system/blockMeshDict",
             "system/snappyHexMeshDict",
             "constant/triSurface/geometry.stl",
+            // GEO-10: the feature edges are lengths too, written in metres.
+            "constant/triSurface/geometry.eMesh",
         ]
         .map(|f| {
             let text = std::fs::read_to_string(dir.join(f)).expect(f);
