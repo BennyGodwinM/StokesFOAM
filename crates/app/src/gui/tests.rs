@@ -9815,9 +9815,7 @@ fn test_issue_125_box_sizing_note_explains_a_zero_upstream_box() {
     assert_eq!(app.geometry.refinement_boxes.len(), 1);
     let (box_min, box_max) = app.geometry.refinement_boxes[0].bounds();
     let body = app.geometry.imported_mesh.as_ref().unwrap().bounding_box();
-    for axis in 0..3 {
-        assert_eq!(box_min[axis], body.min[axis], "min axis {axis}");
-    }
+    assert_eq!(box_min, body.min, "min corner");
     assert_eq!(box_max[1], body.max[1]);
     assert_eq!(box_max[2], body.max[2]);
 
