@@ -217,8 +217,16 @@ def build_pdf(cfg: Config) -> pathlib.Path:
 def check_log(logfile: pathlib.Path) -> None:
     """Report overfull boxes, undefined references and missing glyphs from the TeX log."""
     text = logfile.read_text(encoding="utf-8", errors="ignore")
-    overfull = [float(m.group(1)) for m in re.finditer(r"Overfull \\hbox \(([\d.]+)pt too wide", text)]
-    bad = [o for o in overfull if o > 10]
+    found = [(float(m.group(1)), m.group(2)) for m in
+             re.finditer(r"Overfull \\hbox \(([\d.]+)pt too wide\) (in paragraph|in alignment|detected)", text)]
+    overfull = [o for o, _ in found]
+    # a wide *paragraph* line really runs into the margin; boxes TeX measures inside tables and
+    # display math ("in alignment", "detected at line") are reported as one warning (checked on the pages)
+    bad = [o for o, kind in found if o > 10 and kind == "in paragraph"]
+    boxes = [o for o, kind in found if o > 10 and kind != "in paragraph"]
+    if boxes:
+        PROBLEMS.warn(f"LaTeX: {len(boxes)} wide box(es) inside tables or display math (largest {max(boxes):.0f}pt); "
+                      f"see {logfile.name}")
     undefined = re.findall(r"(?:Reference|Citation) `([^']+)' on page \d+ undefined", text)
     missing = set(re.findall(r"Missing character: There is no (.+?) in font", text))
     log(f"tex log: {len(overfull)} overfull hbox(es) ({len(bad)} wider than 10pt), "

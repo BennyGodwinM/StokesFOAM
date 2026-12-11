@@ -147,6 +147,15 @@
 
 % ---- code (pandoc's Shaded environment is mapped to a hairline panel) ------------------------
 \RequirePackage{fancyvrb}
+\RequirePackage{fvextra}
+\fvset{breaklines=true,breakanywhere=true,breaksymbolleft={},breakindent=1.2em}
+% IBM Plex has no straight phi (U+03D5, what unicode-math means by \phi): use the curly one
+\AtBeginDocument{\let\phi\varphi}
+\RequirePackage{newunicodechar}
+\newunicodechar{ϕ}{φ}
+\newcommand{\sfinline}[1]{\texttt{#1}}
+% a figure's `source=` line: printed under the caption, left out of the list of figures
+\newcommand{\figsource}[1]{\ifx\protect\@typeset@protect\\[2pt]{\sfMonoFont\footnotesize\color{sfMuted}#1}\fi}
 \newenvironment{sfCode}{\par\vspace{4pt}\begin{tcolorbox}[enhanced,breakable,colback=sfSurface,colframe=sfHair,boxrule=0.4pt,
   arc=2mm,left=2.5mm,right=2mm,top=2mm,bottom=2mm,before skip=6pt,after skip=8pt]\setlength{\parskip}{0pt}}{\end{tcolorbox}\par}
 

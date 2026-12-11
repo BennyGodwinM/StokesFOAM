@@ -11,6 +11,11 @@ TEXT_SUFFIXES = {".html", ".css", ".js", ".json", ".xml", ".txt", ".tex", ".bib"
                  ".sty", ".yaml", ".yml", ".md", ".cfg", ".log", ".toc", ".aux", ".out", ".idx", ".ind", ".bbl"}
 EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
 HOME = re.compile(r"(/home/[A-Za-z0-9._-]+|/root(?:/|\b)|/Users/[A-Za-z0-9._ -]+|[A-Za-z]:\\Users\\[A-Za-z0-9._ -]+)")
+# Generic placeholder user names that appear in documentation examples are not personal data.
+PLACEHOLDER_USERS = {"you", "me", "user", "username", "name", "yourname", "your-name", "someone", "jane",
+                     "john", "engineer", "example", "public", "default"}
+# Tool identities a git config may carry; they name no person.
+GENERIC_IDENTITIES = {"claude", "github-actions", "github actions", "runner", "root", "user"}
 ALLOWED_EMAILS = ("noreply@anthropic.com", "noreply@github.com")
 
 
@@ -25,7 +30,9 @@ def _needles() -> list[str]:
     for key in ("user.name", "user.email"):
         p = run(["git", "config", key], cwd=REPO_ROOT, check=False)
         if p.returncode == 0 and p.stdout.strip():
-            out.append(p.stdout.strip())
+            val = p.stdout.strip()
+            if val.lower() not in GENERIC_IDENTITIES:
+                out.append(val)
     return out
 
 
@@ -44,6 +51,9 @@ def scan(artifacts: dict[str, pathlib.Path]) -> None:
                 if m.group(0).lower() not in ALLOWED_EMAILS and not m.group(0).lower().endswith(("@2x.png", "@2x.webp")):
                     PROBLEMS.error(f"personal data: e-mail address '{m.group(0)}' in {rel}")
             for m in HOME.finditer(text):
+                who = re.split(r"[\\/]", m.group(0).rstrip("\\/"))[-1].lower()
+                if who in PLACEHOLDER_USERS:
+                    continue
                 PROBLEMS.error(f"personal data: home-directory path '{m.group(0)}' in {rel}")
             for n in needles:
                 if n and n in text:

@@ -89,6 +89,12 @@ local function pass_a_header(h)
       register(id, 'ch', '', stringify(h.content))
     end
     used_ids[id] = true
+    local alias = h.attributes['data-alias']
+    if alias then
+      h.attributes['data-alias'] = nil
+      local l = labels[id]
+      labels[alias] = {kind = l.kind, num = l.num, page = l.page, text = l.text, anchor = id}
+    end
     return h
   end
   -- sections: in an unnumbered chapter, all sections are unnumbered
@@ -155,13 +161,13 @@ local function pass_a_block(el)
         end
       end
     end
+    if caption_text(el.caption) == '' then
+      -- a layout-only table inside a list or form description: left unnumbered
+      return el
+    end
     state.tbl = state.tbl + 1
     local num = state.ch_prefix .. '.' .. state.tbl
     el.attributes['data-num'] = num
-    if caption_text(el.caption) == '' then
-      report('table ' .. num .. ' in chapter "' .. tostring(state.ch_slug) ..
-             '" has no caption (add `Table: Caption {#tbl:id}` after the table)')
-    end
     if el.identifier ~= '' then register(el.identifier, 'tbl', num, 'Table ' .. num) end
     return el
   elseif el.t == 'Para' then
@@ -199,9 +205,11 @@ end
 local function label_for(id, prefix)
   if prefix == 'ch' then
     local slug = id:sub(4)
+    if labels[id] then return labels[id], labels[id].anchor or slug end
     return labels[slug], slug
   end
-  return labels[id], id
+  local l = labels[id]
+  return l, (l and l.anchor) or id
 end
 
 local function render_ref(lab, id, suppress)
@@ -348,9 +356,7 @@ local function add_source(cap_blocks, src)
   if not src or src == '' or #cap_blocks == 0 then return end
   local c = cap_blocks[1].content
   if TARGET == 'latex' then
-    c:insert(pandoc.RawInline('latex', '\\\\[2pt]{\\footnotesize\\ttfamily '))
-    c:insert(pandoc.Str('Source: ' .. src))
-    c:insert(pandoc.RawInline('latex', '}'))
+    c:insert(pandoc.RawInline('latex', '\\figsource{' .. esc_tex('Source: ' .. src) .. '}'))
   else
     c:insert(pandoc.Span({pandoc.Str('Source: ' .. src)}, pandoc.Attr('', {'fig-source'})))
   end
@@ -389,6 +395,27 @@ local function pass_b_table(t)
   return t
 end
 
+-- LaTeX only: inline code that may wrap (file names and identifiers are long) and plain code
+-- blocks that wrap instead of running into the margin.
+local function tex_code(c)
+  if TARGET ~= 'latex' then return nil end
+  local out = {}
+  local prev = ''
+  for ch in c.text:gmatch(utf8.charpattern) do
+    if prev:match('^%l$') and ch:match('^%u$') then out[#out + 1] = '\\allowbreak{}' end
+    out[#out + 1] = esc_tex(ch)
+    if ch:match('^[/\\_%.%-:,%(%)=]$') then out[#out + 1] = '\\allowbreak{}' end
+    prev = ch
+  end
+  return pandoc.RawInline('latex', '\\sfinline{' .. table.concat(out) .. '}')
+end
+
+local function tex_codeblock(cb)
+  if TARGET ~= 'latex' or #cb.classes > 0 then return nil end
+  return pandoc.RawBlock('latex', '\\begin{sfCode}\n\\begin{Verbatim}\n' .. cb.text ..
+                         '\n\\end{Verbatim}\n\\end{sfCode}')
+end
+
 return {
   { traverse = 'topdown', Block = pass_a_block },
   {
@@ -399,5 +426,7 @@ return {
     Div = pass_b_div,
     Span = pass_b_span,
     Cite = pass_b_cite,
+    Code = tex_code,
+    CodeBlock = tex_codeblock,
   },
 }

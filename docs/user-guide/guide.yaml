@@ -31,19 +31,52 @@ paper: a4paper                   # a4paper | letterpaper (PDF)
 front:
   - 00-preface.md
 
-# Numbered chapters (Chapter 1, 2, ...) grouped in Parts (I-V). The content agents append the
-# chapter files of their part below, e.g.:   - 10-introduction.md
+# Numbered chapters (Chapter 1, 2, ...) grouped in Parts (I-V); chapter files are added here in order.
 parts:
   - title: Getting started
-    chapters: []
+    chapters:
+      - 01-introduction.md
+      - 02-installation.md
+      - 03-quickstart.md
+      - 04-interface-tour.md
   - title: Concepts & theory
-    chapters: []
+    chapters:
+      - 10-cfd-fundamentals.md
+      - 11-turbulence-and-rans.md
+      - 12-meshing-theory.md
+      - 13-numerical-methods.md
+      - 14-forces-and-coefficients.md
+      - 15-numerical-trust.md
+      - 16-projects-history-and-recovery.md
+      - 17-glossary.md
   - title: Using StokesFOAM
-    chapters: []
+    chapters:
+      - 20-s01-geometry.md
+      - 21-s02-mesh.md
+      - 22-s03-case-setup.md
+      - 23-s04-run-monitoring.md
+      - 24-s05-post-processing.md
+      - 25-s06-history-trust.md
+      - 26-projects-files.md
+      - 27-settings.md
+      - 28-keyboard-shortcuts-accessibility.md
   - title: Worked examples
-    chapters: []
+    chapters:
+      - 30-recipes-index.md
+      - 31-short-recipes.md
+      - 32-example-backward-facing-step.md
+      - 33-example-airfoil-2d-naca0012.md
+      - 34-example-bluff-body-3d.md
+      - 35-example-motorbike-style-external.md
+      - 36-example-design-iteration-with-history.md
+      - 37-example-reproducible-study-headless.md
   - title: Reference
     chapters:
+      - 50-troubleshooting.md
+      - 51-faq.md
+      - 52-reference-settings.md
+      - 53-file-formats.md
+      - 54-limitations-and-roadmap.md
       - 99-style-sample.md
 
 # Lettered appendices (Appendix A, B, ...). The License appendix is added by the build.

@@ -11,6 +11,7 @@ citation key, a colour pair below its WCAG contrast threshold, or personal data 
 from __future__ import annotations
 
 import argparse
+import os
 import pathlib
 import sys
 
@@ -31,8 +32,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--serve", action="store_true", help="serve _build/html locally after building")
     ap.add_argument("--port", type=int, default=8000, help="port for --serve (default 8000)")
     ap.add_argument("--check-contrast", action="store_true", help="print the colour-contrast table and exit")
+    ap.add_argument("--strict-images", action="store_true",
+                    help="fail on a missing screenshot instead of drawing a placeholder (use for releases)")
     ap.add_argument("--clean", action="store_true", help="delete _build first")
     args = ap.parse_args(argv)
+    if args.strict_images:
+        os.environ["GUIDE_STRICT_IMAGES"] = "1"
 
     try:
         toks = tokens.parse_brand()

@@ -17,7 +17,7 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 from PIL import Image
 
 from . import content, tokens
-from .common import (BUILD_DIR, PROBLEMS, SITE_DIR, SRC_DIR, BuildError, Chapter, Config, log)
+from .common import (asset, BUILD_DIR, PROBLEMS, SITE_DIR, SRC_DIR, BuildError, Chapter, Config, log)
 
 HTML_DIR = BUILD_DIR / "html"
 STOP = set("the a an and or of to in is are for on with as at by it this that be from can you your "
@@ -123,7 +123,7 @@ def postprocess(ch: Chapter, fragment: str, edit_base: str | None) -> Page:
         alt = kv_alt or img.get("alt") or (text_of(cap) if cap else "")
         img["alt"] = alt
         src = img.get("src", "")
-        if src.lower().endswith(".svg") and (SRC_DIR / src).is_file():
+        if src.lower().endswith(".svg") and asset(src).is_file():
             _inline_svg(soup, img, alt, fig.get("id") or ch.slug)
             fig["class"] = fig.get("class", []) + ["svg-figure"]
         else:
@@ -186,7 +186,7 @@ def postprocess(ch: Chapter, fragment: str, edit_base: str | None) -> Page:
 
 def _inline_svg(soup: BeautifulSoup, img: Tag, alt: str, uid: str) -> None:
     """Inline an SVG figure so `currentColor` follows the page theme (an <img> cannot)."""
-    text = (SRC_DIR / img["src"]).read_text(encoding="utf-8")
+    text = asset(img["src"]).read_text(encoding="utf-8")
     text = re.sub(r"<\?xml[^>]*\?>|<!DOCTYPE[^>]*>|<!--.*?-->", "", text, flags=re.S).strip()
     prefix = re.sub(r"[^a-zA-Z0-9]+", "-", uid).strip("-") + "-"
     ids = set(re.findall(r'\bid="([^"]+)"', text))
@@ -216,7 +216,7 @@ def _themed_image(soup: BeautifulSoup, img: Tag, ch: Chapter) -> None:
     src = img.get("src", "")
     m = re.match(r"^(.*)-(dark|light)(\.[A-Za-z0-9]+)$", src)
     # intrinsic size avoids layout shift
-    f = SRC_DIR / src
+    f = asset(src)
     if f.is_file() and f.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp", ".gif"):
         try:
             with Image.open(f) as im:
@@ -229,7 +229,7 @@ def _themed_image(soup: BeautifulSoup, img: Tag, ch: Chapter) -> None:
         return
     dark = f"{m.group(1)}-dark{m.group(3)}"
     light = f"{m.group(1)}-light{m.group(3)}"
-    have_dark, have_light = (SRC_DIR / dark).is_file(), (SRC_DIR / light).is_file()
+    have_dark, have_light = asset(dark).is_file(), asset(light).is_file()
     if not (have_dark and have_light):
         return
     pic = soup.new_tag("picture", attrs={"data-themed": "1"})
@@ -493,12 +493,12 @@ def copy_images(facts: dict[str, Any], pages: list[Page]) -> None:
         if m:
             for v in ("dark", "light"):
                 cand = f"{m.group(1)}-{v}{m.group(3)}"
-                if (SRC_DIR / cand).is_file():
+                if asset(cand).is_file():
                     used.add(cand)
     for u in sorted(used):
         dst = HTML_DIR / u
         dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(SRC_DIR / u, dst)
+        shutil.copy2(asset(u), dst)
 
 
 # ---------------------------------------------------------------- post-build verification

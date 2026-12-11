@@ -19,6 +19,7 @@ REPO_ROOT = GUIDE_DIR.parents[1]
 SITE_DIR = GUIDE_DIR / "site"
 SRC_DIR = GUIDE_DIR / "src"
 BUILD_DIR = GUIDE_DIR / "_build"
+PLACEHOLDER_DIR = BUILD_DIR / "placeholders"  # generated stand-ins for screenshots not yet captured
 THEME_RS = REPO_ROOT / "crates" / "app" / "src" / "theme.rs"
 BRAND_MD = REPO_ROOT / "docs" / "design" / "brand.md"
 
@@ -48,6 +49,12 @@ class Problems:
 
 
 PROBLEMS = Problems()
+
+
+def asset(rel: str) -> pathlib.Path:
+    """Path of a chapter asset (`img/...`): the real file in src/, else a generated placeholder."""
+    real = SRC_DIR / rel
+    return real if real.is_file() else PLACEHOLDER_DIR / rel
 
 
 def log(msg: str) -> None:

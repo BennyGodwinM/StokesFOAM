@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import json
 import pathlib
+import os
 import re
 import shutil
 import subprocess
@@ -11,7 +12,7 @@ from typing import Any, Iterator
 
 import yaml
 
-from .common import (BUILD_DIR, PROBLEMS, REPO_ROOT, SITE_DIR, SRC_DIR, BuildError, Chapter, Config,
+from .common import (PLACEHOLDER_DIR, asset, BUILD_DIR, PROBLEMS, REPO_ROOT, SITE_DIR, SRC_DIR, BuildError, Chapter, Config,
                      log, read_front_matter, run)
 
 MD_FORMAT = ("markdown-auto_identifiers-implicit_header_references+smart+fenced_divs"
@@ -54,7 +55,7 @@ def convert_chapter(cfg: Config, ch: Chapter) -> dict:
     cmd = ["pandoc", "-f", MD_FORMAT, "-t", "json",
            "--lua-filter", str(SITE_DIR / "filters" / "chapter.lua"),
            "-M", f"guide-slug={ch.slug}", "-M", f"guide-kind={kind}", "-M", f"guide-file={ch.file or ''}",
-           "--resource-path", str(SRC_DIR), str(ch.path)]
+           "--resource-path", os.pathsep.join([str(SRC_DIR), str(PLACEHOLDER_DIR)]), str(ch.path)]
     proc = run(cmd, check=False)
     if proc.returncode != 0:
         PROBLEMS.error(f"{ch.file or ch.slug}: pandoc failed: {proc.stderr.strip()}")
@@ -142,6 +143,57 @@ def bib_keys(cfg: Config) -> set[str]:
     return set(re.findall(r"^@\w+\s*\{\s*([^,\s]+)\s*,", text, re.M))
 
 
+SCREEN_RE = re.compile(r"^img/screens/(.+)-(dark|light)\.png$")
+_WARNED: set[str] = set()
+
+
+def make_placeholder(url: str, where: str) -> bool:
+    """Draw a labelled stand-in for a screenshot that has not been captured yet.
+
+    Only `img/screens/<name>-<dark|light>.png` qualifies. Both theme variants are made so the
+    theme-aware picture works. It is a warning, not an error, unless GUIDE_STRICT_IMAGES=1
+    (`build.py --strict-images`), which the release build should use.
+    """
+    m = SCREEN_RE.match(url)
+    if not m:
+        return False
+    name = m.group(1)
+    if os.environ.get("GUIDE_STRICT_IMAGES") == "1":
+        return False
+    from PIL import Image, ImageDraw, ImageFont
+    pal = {"dark": ("#08090A", "#0F1114", "#1C1F24", "#E8EAED", "#8A9099", "#6FA8FF"),
+           "light": ("#FFFFFF", "#F6F7F9", "#E3E5E9", "#0B0C0E", "#5B6068", "#1F5FD0")}
+    for theme, (bg, surf, hair, text, muted, blue) in pal.items():
+        out = PLACEHOLDER_DIR / f"img/screens/{name}-{theme}.png"
+        if out.exists() or (SRC_DIR / out.relative_to(PLACEHOLDER_DIR)).is_file():
+            continue
+        out.parent.mkdir(parents=True, exist_ok=True)
+        w, h = 1280, 720
+        im = Image.new("RGB", (w, h), bg)
+        d = ImageDraw.Draw(im)
+        d.rounded_rectangle((24, 24, w - 24, h - 24), radius=12, fill=surf, outline=hair, width=2)
+
+        def font(size: int, mono: bool = False):
+            for f in (("IBMPlexMono-Regular.ttf" if mono else "IBMPlexSans-Regular.ttf"),):
+                for base in ("/usr/share/fonts/truetype/ibm-plex/", ""):
+                    try:
+                        return ImageFont.truetype(base + f, size)
+                    except OSError:
+                        pass
+            return ImageFont.load_default(size)
+
+        d.text((w // 2, h // 2 - 60), "SCREENSHOT NOT CAPTURED YET", font=font(30, True), fill=blue, anchor="mm")
+        d.text((w // 2, h // 2), "Placeholder image; the real screen replaces it when captured.",
+               font=font(26), fill=text, anchor="mm")
+        d.text((w // 2, h // 2 + 56), f"src/img/screens/{name}-{theme}.png", font=font(22, True),
+               fill=muted, anchor="mm")
+        im.save(out, optimize=True)
+    if url not in _WARNED:
+        _WARNED.add(url)
+        PROBLEMS.warn(f"{where}: screenshot not captured yet, using a placeholder: src/{url}")
+    return True
+
+
 def validate(cfg: Config, chapters: list[Chapter]) -> dict[str, Any]:
     """Missing images, alt text, unknown citation keys, broken .md links. Returns facts."""
     keys = bib_keys(cfg)
@@ -160,7 +212,7 @@ def validate(cfg: Config, chapters: list[Chapter]) -> dict[str, Any]:
                     PROBLEMS.error(f"{where}: remote image '{url}' - the guide must work offline; "
                                    f"store it under src/img/")
                     continue
-                if not (SRC_DIR / url).is_file():
+                if not (SRC_DIR / url).is_file() and not make_placeholder(url, where):
                     PROBLEMS.error(f"{where}: image not found: src/{url}")
                 else:
                     images.add(url)
@@ -191,7 +243,7 @@ def _variant(url: str, want: str) -> str | None:
     if not m:
         return None
     cand = f"{m.group(1)}-{want}{m.group(3)}"
-    return cand if (SRC_DIR / cand).is_file() else None
+    return cand if asset(cand).is_file() else None
 
 
 def rewrite_links(blocks: list[Any], file_to_slug: dict[str, str], target: str) -> None:
@@ -227,7 +279,7 @@ def latex_images(blocks: list[Any], out_img: pathlib.Path) -> None:
                 use = light
             else:
                 PROBLEMS.warn(f"print build: no -light variant for {url}; using the dark screenshot")
-        src = SRC_DIR / use
+        src = asset(use)
         rel = pathlib.PurePosixPath(use)
         if src.suffix.lower() == ".svg":
             dst_rel = rel.with_suffix(".pdf")

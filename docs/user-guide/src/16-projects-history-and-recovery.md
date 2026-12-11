@@ -36,7 +36,7 @@ A project named `wing` produces:
 | `wing.convergence.json` | Mesh convergence studies (Chapter 15) |
 | `wing.snapshots/` | Snapshots of the case inputs, and the blob store |
 
-: Files of a project. {#tbl:files}
+: Files of a project. {#tbl:project-files}
 
 The project name is part of every file name. The application refuses to create a project whose name already exists in the folder, compared the way the file system compares names, so `alpha` and `Alpha` collide on Windows. It also refuses when files left by an earlier project of the same name are still in the folder (a lock, recovery data, a history). Those files are keyed on the name alone, and a new project would otherwise pick up another project's history.
 
