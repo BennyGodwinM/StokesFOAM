@@ -187,7 +187,7 @@ The mesh and solver logs are `mesh.log` and `run.log` inside the case variant. T
 1. Launch StokesFOAM and press Ctrl+O (File > Open Project…). In the native dialog choose `PitzDaily.stokesfoam.json`.
 2. Click the **Run & Monitor** tab. With a headless run recorded the screen shows the Run History table with the columns Run ID, Started, Status, Source and three unlabelled action columns (Lock/Unlock, Re-run, Delete).
 
-![Run & Monitor with the Run History table. The headless pitzDaily run is listed with Source "Headless" (hover shows "Sweep: sweep.toml") and Status "Converged".](img/screens/s04-run-converged-dark.png){#fig:bfs-history width=90%}
+![Run & Monitor with the Run History table. A headless run is listed with Source "Headless" and, when it converged, Status "Converged".](img/screens/s04-run-converged-dark.png){#fig:bfs-history width=90%}
 
 Look at @fig:bfs-history. The row's Source column reads **Headless**; hovering the word shows "Sweep: " followed by the sweep script's name. Click the Run ID in the first column (its hover text is "Open this run's solver log") to open that run's solver log in Notepad. The history table makes no difference between a run you watched and one that ran overnight (requirement TOR-04-5XAwmFI).
 
@@ -207,7 +207,7 @@ With no Run History record for that folder, the screen opens the results on disk
 
 Fields are read from the final time directory. The case must be written in ASCII; the tutorial is. A binary case is refused with "Set writeFormat ascii in system/controlDict and run the case again, then retry."
 
-![Post-Processing of the pitzDaily results: boundary coloured by pressure, the field selector, the cut-plane controls and the Report Preview.](img/screens/s05-post-populated-dark.png){#fig:bfs-post width=90%}
+![Post-Processing with a converged run loaded: the field selector, the cut-plane controls and the Report Preview.](img/screens/s05-post-populated-dark.png){#fig:bfs-post width=90%}
 
 On @fig:bfs-post:
 
@@ -370,7 +370,7 @@ Use the *actual* cell counts reported by `checkMesh` in each `mesh.log`, not the
 
 Open **History & Trust**. Without any recorded edit the change-history region reads "No changes recorded yet for this case." That is correct for a project whose case was not built in the wizard.
 
-![History & Trust, with the Mesh Convergence / GCI Study region and the Credibility Record card.](img/screens/s06-history-populated-dark.png){#fig:bfs-trust width=90%}
+![History & Trust, with the change history, the Mesh Convergence / GCI Study region and the Credibility Record card.](img/screens/s06-history-populated-dark.png){#fig:bfs-trust width=90%}
 
 Click **View Credibility Record** (the button then reads "Hide Credibility Record"). Choose the run in the run list. The card lists all four items, and a missing one reads **Not Done**:
 
