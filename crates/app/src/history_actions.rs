@@ -164,8 +164,9 @@ fn check(request: &HistoryRequest, log: &ChangeLog) -> Result<(), ErrorBanner> {
                         .to_string()
                 } else {
                     format!(
-                        "Choose \"Suppress with its dependents\" to suppress change #{id} \
-                         together with {}, or suppress those first.",
+                        "Choose \"{}\" to suppress change #{id} together with {}, or \
+                         suppress those first.",
+                        crate::screens::history_trust::SUPPRESS_ALL_BUTTON,
                         ordinals_text(&log.dependents_closure(*id))
                     )
                 };
