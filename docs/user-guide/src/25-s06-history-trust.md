@@ -262,7 +262,10 @@ Take the drag coefficient on three meshes with $N_1 = 8.0$, $N_2 = 2.83$ and $N_
 
 1. Representative sizes: $h_i = N_i^{-1/3}$. Here $r_{21} = r_{32} = (8.0/2.83)^{1/3} = 1.41$, which is $\sqrt{2}$.
 2. Differences: $\epsilon_{21} = \phi_2 - \phi_1 = 0.0050$ and $\epsilon_{32} = \phi_3 - \phi_2 = 0.0112$.
-3. Apparent order for a constant ratio and monotone convergence: $p = \ln(\epsilon_{32}/\epsilon_{21}) / \ln r = \ln(2.24)/\ln(1.41) = 2.33$.
+3. Apparent order for a constant ratio and monotone convergence:
+
+   $$p = \frac{\ln(\epsilon_{32}/\epsilon_{21})}{\ln r} = \frac{\ln(2.24)}{\ln(1.41)} = 2.33$$
+
 4. Relative error: $e_{a,21} = |(\phi_1 - \phi_2)/\phi_1| = 0.0179$.
 5. $\mathrm{GCI}_{21} = 1.25 \times 0.0179 / (1.41^{2.33} - 1) = 0.0223 / 1.243 = 1.8\,\%$.
 
