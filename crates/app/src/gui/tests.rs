@@ -11249,9 +11249,11 @@ fn test_tor_08_uzi6vgm_autosave_follows_the_interval_set_in_settings_and_keeps_i
     app.maybe_autosave_at(t0 + Duration::from_secs(20));
     app.writer.flush();
     assert!(!segment.exists(), "not yet: the interval is 45 seconds");
-    // The window wakes for it at the set interval, not the 30 s default.
+    // The window wakes for it at the set interval, not the 30 s default. Frames advance egui's
+    // clock by 1/60 s each, so 30 of them let every UI transition (`motion::SLOW` = 260 ms)
+    // land before the idle repaint delay is read.
     let mut settled = frame(&ctx, &mut app, vec![]);
-    for _ in 0..4 {
+    for _ in 0..30 {
         settled = frame(&ctx, &mut app, vec![]);
     }
     let delay = repaint_delay(&settled);
