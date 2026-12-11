@@ -83,6 +83,16 @@ impl SnapshotStore {
             && self.object_path(hash).is_file()
     }
 
+    /// Removes the object stored under `hash`, if there is one (nothing else is touched). Only
+    /// for an object nothing refers to any longer: the roll-back journal's copy of the project
+    /// file once the roll-back has finished.
+    pub fn remove_object(&self, hash: &str) -> io::Result<()> {
+        if !self.has_object(hash) {
+            return Ok(());
+        }
+        std::fs::remove_file(self.object_path(hash))
+    }
+
     /// The bytes stored under `hash`, verified against it.
     pub fn get_object(&self, hash: &str) -> io::Result<Vec<u8>> {
         let bytes = std::fs::read(self.object_path(hash))?;
