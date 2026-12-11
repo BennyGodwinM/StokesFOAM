@@ -35,7 +35,7 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     try:
-        toks = tokens.parse_theme_rs()
+        toks = tokens.parse_brand()
         report, failures = tokens.check_all(toks)
         if args.check_contrast:
             print("\n".join(report))

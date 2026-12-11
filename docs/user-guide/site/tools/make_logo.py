@@ -1,45 +1,41 @@
 #!/usr/bin/env python3
-"""Maintainer tool: regenerate the logo files (mark + outlined wordmark).
+"""Maintainer tool: regenerate the logo files (mark, outlined wordmarks, favicon).
 
-The mark: three streamlines deflected by a body, drawn with one stroke width like the app's icon
-set, in the app's accent/ink tokens. The wordmark is Inter SemiBold converted to outlines so it
-renders identically everywhere (no font dependency). Outputs are committed.
+The mark: three streamlines deflected by a body, one stroke width, in the brand blue and ink.
+"StokesFOAM" is IBM Plex Serif Medium and "Benny" is Instrument Sans 700 (the name wordmark),
+both converted to outlines so they render identically everywhere. Outputs are committed.
 
-    python3 docs/user-guide/site/tools/make_logo.py
+    python3 docs/user-guide/site/tools/make_logo.py     # needs fonttools, brotli, fonts-ibm-plex, npm cache
 """
 import pathlib
+import sys
 
 from fontTools.pens.svgPathPen import SVGPathPen
 from fontTools.pens.transformPen import TransformPen
 from fontTools.ttLib import TTFont
 
 SITE = pathlib.Path(__file__).resolve().parents[1]
-INTER = "/usr/share/fonts/opentype/inter/Inter-SemiBold.otf"
+PLEX_SERIF = "/usr/share/fonts/truetype/ibm-plex/IBMPlexSerif-Medium.ttf"
+INSTRUMENT = sys.argv[1] if len(sys.argv) > 1 else "instrument-sans-latin-700-normal.woff2"
 
-# app tokens (crates/app/src/theme.rs)
-DARK = dict(paper="#15171A", ink="#E6E8EA", accent="#4FA8D8")
-LIGHT = dict(paper="#F1F3F4", ink="#1B1E21", accent="#1E6FA3")
+DARK = dict(bg="#08090A", ink="#E8EAED", blue="#6FA8FF")
+LIGHT = dict(bg="#FFFFFF", ink="#0B0C0E", blue="#2F6FEB")
 
-MARK_STREAMS = (
-    '<path d="M6 17H22C32 17 33 12 40 12C47 12 49 17 58 17"/>'
-    '<path d="M6 47H22C32 47 33 52 40 52C47 52 49 47 58 47"/>'
-    '<path d="M6 32H20M52 32H58"/>'
-)
+STREAMS = ('<path d="M6 17H22C32 17 33 12 40 12C47 12 49 17 58 17"/>'
+           '<path d="M6 47H22C32 47 33 52 40 52C47 52 49 47 58 47"/>'
+           '<path d="M6 32H20M52 32H58"/>')
 
 
-def mark_svg(ink: str, accent: str, sw: float = 3.5) -> str:
-    return (f'<g fill="none" stroke="{accent}" stroke-width="{sw}" stroke-linecap="round" '
-            f'stroke-linejoin="round">{MARK_STREAMS}</g>'
-            f'<circle cx="37" cy="32" r="8.5" fill="{ink}"/>')
+def mark(ink: str, blue: str, sw: float = 3.5) -> str:
+    return (f'<g fill="none" stroke="{blue}" stroke-width="{sw}" stroke-linecap="round" '
+            f'stroke-linejoin="round">{STREAMS}</g><circle cx="37" cy="32" r="8.5" fill="{ink}"/>')
 
 
-def outline(text: str, size: float, tracking: float = 0.0):
-    font = TTFont(INTER)
+def outline(font_path: str, text: str, size: float, tracking: float = 0.0):
+    font = TTFont(font_path)
     gs, cmap, hmtx = font.getGlyphSet(), font.getBestCmap(), font["hmtx"]
-    upm = font["head"].unitsPerEm
-    k = size / upm
-    x = 0.0
-    paths = []
+    k = size / font["head"].unitsPerEm
+    x, paths = 0.0, []
     for ch in text:
         name = cmap[ord(ch)]
         pen = SVGPathPen(gs, ntos=lambda v: f"{v:.2f}".rstrip("0").rstrip("."))
@@ -50,43 +46,42 @@ def outline(text: str, size: float, tracking: float = 0.0):
 
 
 def main() -> None:
-    size = 40.0
-    a_path, a_w = outline("Stokes", size, -0.4)
-    b_path, b_w = outline("FOAM", size, -0.4)
-    gap = 0.0
-    total_w = a_w + gap + b_w
-    cap_top = size * 0.73
-    # wordmark viewBox: 0 -cap .. descender; keep a little room for 'k' ascender
-    wm_vb = f"0 {-size * 0.80:.1f} {total_w:.1f} {size * 1.0:.1f}"
-    (SITE / "templates/partials").mkdir(parents=True, exist_ok=True)
-
-    # inline header logo: mark + wordmark, themed through CSS variables
-    inline = (
-        f'<svg class="logo" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {64 + 12 + total_w * 64 / 64:.1f} 64" '
-        f'role="img" aria-label="StokesFOAM" focusable="false">'
-        f'<g class="logo-mark" fill="none" stroke="var(--accent)" stroke-width="3.5" stroke-linecap="round" '
-        f'stroke-linejoin="round">{MARK_STREAMS}</g><circle class="logo-body" cx="37" cy="32" r="8.5" fill="var(--ink)"/>'
-        f'<g transform="translate(76 43.5)"><path class="logo-w1" fill="var(--ink)" d="{a_path}"/>'
-        f'<path class="logo-w2" fill="var(--accent)" transform="translate({a_w + gap:.2f} 0)" d="{b_path}"/></g></svg>'
-    )
-    (SITE / "templates/partials/logo.svg.html").write_text(inline + "\n", encoding="utf-8")
-
-    def standalone(c: dict, bg: bool) -> str:
-        w = 76 + total_w
-        rect = f'<rect width="{w:.1f}" height="64" rx="8" fill="{c["paper"]}"/>' if bg else ""
-        return (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w:.1f} 64" role="img" '
-                f'aria-label="StokesFOAM">{rect}{mark_svg(c["ink"], c["accent"])}'
-                f'<g transform="translate(76 43.5)"><path fill="{c["ink"]}" d="{a_path}"/>'
-                f'<path fill="{c["accent"]}" transform="translate({a_w:.2f} 0)" d="{b_path}"/></g></svg>\n')
-
     img = SITE / "static/img"
     img.mkdir(parents=True, exist_ok=True)
-    (img / "logo-light.svg").write_text(standalone(LIGHT, False), encoding="utf-8")
-    (img / "logo-dark.svg").write_text(standalone(DARK, False), encoding="utf-8")
+    (SITE / "templates/partials").mkdir(parents=True, exist_ok=True)
+
+    # header mark only (the product name is live text in the page)
+    (SITE / "templates/partials/logo.svg.html").write_text(
+        '<svg class="logo" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" aria-hidden="true" focusable="false">'
+        '<g fill="none" stroke="var(--blue)" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round">'
+        + STREAMS + '</g><circle cx="37" cy="32" r="8.5" fill="var(--ink)"/></svg>\n', encoding="utf-8")
+
+    # StokesFOAM wordmark (mark + outlined serif name) for the PDF title page
+    size = 40.0
+    p, w = outline(PLEX_SERIF, "StokesFOAM", size, -0.2)
+    for tag, c in (("light", LIGHT), ("dark", DARK)):
+        total = 76 + w
+        (img / f"logo-{tag}.svg").write_text(
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {total:.1f} 64" role="img" aria-label="StokesFOAM">'
+            f'{mark(c["ink"], c["blue"])}<g transform="translate(76 44)"><path fill="{c["ink"]}" d="{p}"/></g></svg>\n',
+            encoding="utf-8")
     fav = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><title>StokesFOAM</title>'
-           f'<rect width="64" height="64" rx="12" fill="{DARK["paper"]}"/>{mark_svg(DARK["ink"], DARK["accent"], 4)}</svg>\n')
+           f'<rect width="64" height="64" rx="12" fill="{DARK["bg"]}"/>{mark(DARK["ink"], DARK["blue"], 4)}</svg>\n')
     (img / "favicon.svg").write_text(fav, encoding="utf-8")
-    print("logo files written; wordmark width", round(total_w, 1))
+
+    # "Benny" name wordmark, Instrument Sans 700, letter-spacing -0.025em
+    size = 40.0
+    bp, bw = outline(INSTRUMENT, "Benny", size, -0.025 * size)
+    cap = size * 0.75
+    vb = f"0 {-cap:.1f} {bw:.1f} {cap + size * 0.25:.1f}"
+    (SITE / "templates/partials/benny.svg.html").write_text(
+        f'<svg class="benny" xmlns="http://www.w3.org/2000/svg" viewBox="{vb}" role="img" aria-label="Benny" '
+        f'focusable="false"><path fill="currentColor" d="{bp}"/></svg>\n', encoding="utf-8")
+    for tag, c in (("light", LIGHT), ("dark", DARK)):
+        (img / f"benny-{tag}.svg").write_text(
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="{vb}" role="img" aria-label="Benny">'
+            f'<path fill="{c["ink"]}" d="{bp}"/></svg>\n', encoding="utf-8")
+    print("logo files written")
 
 
 if __name__ == "__main__":

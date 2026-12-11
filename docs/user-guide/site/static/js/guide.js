@@ -31,6 +31,16 @@
   if (mq && mq.addEventListener) mq.addEventListener('change', function () { if (stored() === 'system') syncPictures(); });
   applyTheme(stored(), false);
 
+  /* ---------------------------------------------------------------- entrance motion (off under reduced motion) */
+  var calm = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (!calm && 'IntersectionObserver' in window) {
+    root.classList.add('js-motion');
+    var io = new IntersectionObserver(function (entries) {
+      entries.forEach(function (e) { if (e.isIntersecting || e.boundingClientRect.top < 0) { e.target.classList.add('in'); io.unobserve(e.target); } });
+    }, { rootMargin: '0px 0px -8% 0px' });
+    $$('.prose > *, .article-foot').forEach(function (el) { el.classList.add('rise'); io.observe(el); });
+  }
+
   /* ---------------------------------------------------------------- sidebar drawer (small screens) */
   var toggle = $('.nav-toggle'), sidebar = $('#sidebar'), scrim = $('.sidebar-scrim');
   function setNav(open) {

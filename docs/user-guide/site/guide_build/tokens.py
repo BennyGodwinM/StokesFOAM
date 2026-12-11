@@ -1,40 +1,69 @@
-"""Design tokens: parsed from the app's theme.rs (single source of truth) + derived web tokens.
+"""Design tokens for the guide: the Benny brand (docs/design/brand.md) + the app's status colours.
 
-`python3 docs/user-guide/build.py --check-contrast` prints the whole contrast table.
-The build fails if any foreground/background pair misses its WCAG 2.2 threshold
-(4.5:1 body text, 3:1 non-text UI) -- CLAUDE.md "Contrast".
+Colours are parsed from docs/design/brand.md (the single source; the app adopts the same values)
+and, for the error/warning status colours, from crates/app/src/theme.rs. Derived web tokens are mixes
+of those. `python3 docs/user-guide/build.py --check-contrast` prints the whole contrast table; the
+build fails if any foreground/background pair misses its WCAG 2.2 threshold (4.5:1 text, 3:1 UI).
 """
 from __future__ import annotations
 
 import re
 
-from .common import THEME_RS, BuildError
+from .common import BRAND_MD, THEME_RS, BuildError
 
 Rgb = tuple[int, int, int]
 
-TOKEN_FIELDS = ("paper", "fill", "line", "mid", "ink", "accent", "on_accent", "control", "error",
-                "warn", "viewport_bg", "viewport_text", "mesh_surface", "mesh_highlight",
-                "cut_plane", "pick_marker")
+
+def _rgb(h: str) -> Rgb:
+    h = h.lstrip("#")
+    return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
 
 
-def parse_theme_rs() -> dict[str, dict[str, Rgb]]:
-    if not THEME_RS.exists():
-        raise BuildError(f"{THEME_RS} not found: the guide's colours come from the app's theme tokens")
-    src = THEME_RS.read_text(encoding="utf-8")
-    out: dict[str, dict[str, Rgb]] = {}
-    for name in ("DARK", "LIGHT"):
+def parse_brand() -> dict[str, dict[str, Rgb]]:
+    if not BRAND_MD.exists():
+        raise BuildError(f"{BRAND_MD} not found: the guide's colours come from the brand spec")
+    rows: dict[str, list[list[str]]] = {}
+    for line in BRAND_MD.read_text(encoding="utf-8").splitlines():
+        cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        if len(cells) == 3 and not set(cells[0]) <= set("- "):
+            rows[cells[0].lower()] = [re.findall(r"#[0-9A-Fa-f]{6}", c) for c in cells]
+    def need(prefix: str) -> list[list[str]]:
+        for k, v in rows.items():
+            if k.startswith(prefix):
+                return v
+        raise BuildError(f"brand.md colour table has no '{prefix}' row")
+    out: dict[str, dict[str, Rgb]] = {"dark": {}, "light": {}}
+    for mode, col in (("dark", 1), ("light", 2)):
+        t = out[mode]
+        t["bg"] = _rgb(need("background")[col][0])
+        t["surface"] = _rgb(need("surface")[col][0])
+        t["hairline"] = _rgb(need("border")[col][0])
+        t["ink"] = _rgb(need("text")[col][0])
+        t["mid"] = _rgb(need("muted")[col][0])
+        t["link"] = _rgb(need("blue text")[col][0])
+        blue = need("blue fill")
+        t["blue"] = _rgb(blue[col][0])
+        t["on_blue"] = _rgb(blue[0][0 if mode == "dark" else 1])
+        amber = need("amber")[col]
+        t["amber"] = _rgb(amber[0])
+        t["amber_fill"] = _rgb(amber[-1])
+    # chart categorical colours
+    txt = BRAND_MD.read_text(encoding="utf-8")
+    for mode in ("dark", "light"):
+        m = re.search(rf"{mode}:\s*((?:`#[0-9A-Fa-f]{{6}}`\s*)+)", txt)
+        cols = re.findall(r"#[0-9A-Fa-f]{6}", m.group(1)) if m else []
+        for i, c in enumerate(cols):
+            out[mode][f"chart{i + 1}"] = _rgb(c)
+    # status colours from the app's token file
+    src = THEME_RS.read_text(encoding="utf-8") if THEME_RS.exists() else ""
+    for mode, name in (("dark", "DARK"), ("light", "LIGHT")):
         m = re.search(rf"pub const {name}: Tokens = Tokens \{{(.*?)\n\}};", src, re.S)
-        if not m:
-            raise BuildError(f"could not find `pub const {name}: Tokens` in theme.rs")
-        body = re.sub(r"//[^\n]*", "", m.group(1))
-        toks: dict[str, Rgb] = {}
-        for fm in re.finditer(r"(\w+):\s*\(\s*0x([0-9A-Fa-f]{2}),\s*0x([0-9A-Fa-f]{2}),\s*0x([0-9A-Fa-f]{2})\s*\)",
-                              body):
-            toks[fm.group(1)] = (int(fm.group(2), 16), int(fm.group(3), 16), int(fm.group(4), 16))
-        missing = [f for f in TOKEN_FIELDS if f not in toks]
-        if missing:
-            raise BuildError(f"theme.rs {name} is missing tokens {missing}; update the guide's token parser")
-        out[name.lower()] = toks
+        body = re.sub(r"//[^\n]*", "", m.group(1)) if m else ""
+        for f in ("error", "warn"):
+            fm = re.search(rf"\b{f}:\s*\(\s*0x([0-9A-Fa-f]{{2}}),\s*0x([0-9A-Fa-f]{{2}}),\s*0x([0-9A-Fa-f]{{2}})\s*\)", body)
+            if not fm:
+                raise BuildError(f"theme.rs {name} has no `{f}` token")
+            out[mode][f] = (int(fm.group(1), 16), int(fm.group(2), 16), int(fm.group(3), 16))
     return out
 
 
@@ -59,79 +88,76 @@ def contrast(a: Rgb, b: Rgb) -> float:
     return la / lb if la > lb else lb / la
 
 
-# Syntax-highlighting colours (not part of theme.rs; chosen to hold 4.5:1 on the code background).
+# Syntax colours (not in the brand table; chosen from its hues to hold 4.5:1 on the code surface).
 SYNTAX = {
-    "dark": {
-        "kw": (0x6C, 0xB9, 0xE3), "str": (0x93, 0xD5, 0x93), "num": (0xFF, 0xB8, 0x4D),
-        "com": (0x9B, 0xA3, 0xAA), "fn": (0xC8, 0xAE, 0xFF), "typ": (0x5E, 0xD3, 0xCB),
-        "op": (0xE6, 0xE8, 0xEA), "err": (0xFF, 0x8A, 0x80), "pre": (0xE0, 0xA8, 0x8A),
-    },
-    "light": {
-        "kw": (0x1E, 0x6F, 0xA3), "str": (0x1B, 0x69, 0x2C), "num": (0x8A, 0x4B, 0x00),
-        "com": (0x5B, 0x63, 0x68), "fn": (0x6B, 0x3A, 0xA6), "typ": (0x0A, 0x69, 0x64),
-        "op": (0x1B, 0x1E, 0x21), "err": (0xB0, 0x1E, 0x1E), "pre": (0x9A, 0x3C, 0x12),
-    },
+    "dark": {"kw": (0x6F, 0xA8, 0xFF), "str": (0x2C, 0xC4, 0xA8), "num": (0xF5, 0xA5, 0x24),
+             "com": (0x8A, 0x90, 0x99), "fn": (0xB4, 0xA5, 0xF8), "typ": (0x5B, 0x9B, 0xFF),
+             "op": (0xE8, 0xEA, 0xED), "err": (0xFF, 0x8A, 0x80), "pre": (0xF0, 0x8E, 0x78)},
+    "light": {"kw": (0x1F, 0x5F, 0xD0), "str": (0x0B, 0x74, 0x61), "num": (0xA8, 0x5F, 0x00),
+              "com": (0x5B, 0x60, 0x68), "fn": (0x5B, 0x45, 0xC4), "typ": (0x1F, 0x5F, 0xD0),
+              "op": (0x0B, 0x0C, 0x0E), "err": (0xB0, 0x1E, 0x1E), "pre": (0xB4, 0x3B, 0x1E)},
 }
 
 
 def derive(t: dict[str, Rgb], mode: str) -> dict[str, Rgb]:
-    """Web tokens derived from the app tokens (only mixes of existing tokens + syntax colours)."""
     d = dict(t)
-    d["hairline"] = mix(t["line"], t["fill"], 0.40)           # decorative dividers (not required 3:1)
-    d["control_hover"] = mix(t["line"], t["control"], 0.18)
-    d["tint_accent"] = mix(t["accent"], t["fill"], 0.10)
-    d["tint_warn"] = mix(t["warn"], t["fill"], 0.10)
-    d["tint_error"] = mix(t["error"], t["fill"], 0.10)
-    d["tint_neutral"] = t["control"]
-    d["code_bg"] = t["control"] if mode == "light" else mix(t["paper"], t["fill"], 0.55)
+    # control boundary: the faintest mix of muted text over the background that holds 3:1 on both
+    # the page and the surface (WCAG 1.4.11); brand hairlines are decorative and stay as specified.
+    for pct in range(20, 101, 2):
+        c = mix(t["mid"], t["bg"], pct / 100)
+        if contrast(c, t["bg"]) >= 3.05 and contrast(c, t["surface"]) >= 3.05:
+            d["control_border"] = c
+            break
+    d["control_hover"] = mix(t["mid"], t["surface"], 0.09)
+    d["tint_blue"] = mix(t["blue"], t["bg"], 0.11)
+    d["tint_amber"] = mix(t["amber_fill"], t["bg"], 0.07)
+    d["tint_error"] = mix(t["error"], t["bg"], 0.11)
+    d["tint_warn"] = mix(t["warn"], t["bg"], 0.11)
+    d["code_bg"] = t["surface"]
     for k, v in SYNTAX[mode].items():
         d[f"syn_{k}"] = v
     return d
 
 
-# (foreground, background, minimum ratio, what it is)
-def checks(mode: str) -> list[tuple[str, str, float, str]]:
+def checks() -> list[tuple[str, str, float, str]]:
     body, ui = 4.5, 3.0
     c = [
-        ("ink", "paper", body, "body text on page background"),
-        ("ink", "fill", body, "body text on reading surface"),
-        ("mid", "paper", body, "secondary text on page background"),
-        ("mid", "fill", body, "secondary text on reading surface"),
-        ("mid", "control", body, "secondary text on control"),
-        ("ink", "control", body, "text on control"),
-        ("accent", "fill", body, "link text on reading surface"),
-        ("accent", "paper", body, "link text / current item on page background"),
-        ("accent", "control", ui, "focus ring against control"),
-        ("on_accent", "accent", body, "text on accent fill (selected item, primary button)"),
-        ("error", "fill", body, "error text"), ("error", "paper", body, "error text on paper"),
-        ("warn", "fill", body, "warning text"), ("warn", "paper", body, "warning text on paper"),
-        ("line", "fill", ui, "control boundary on reading surface"),
-        ("line", "paper", ui, "control boundary on page background"),
-        ("accent", "fill", ui, "focus ring / current marker on reading surface"),
-        ("accent", "paper", ui, "focus ring on page background"),
-        ("accent", "tint_accent", body, "note title on its tint"),
-        ("ink", "tint_accent", body, "note text on its tint"),
-        ("warn", "tint_warn", body, "warning title on its tint"),
-        ("ink", "tint_warn", body, "warning text on its tint"),
-        ("error", "tint_error", body, "danger title on its tint"),
-        ("ink", "tint_error", body, "danger text on its tint"),
+        ("ink", "bg", body, "body text on the page"),
+        ("ink", "surface", body, "body text on a surface"),
+        ("mid", "bg", body, "muted text on the page"),
+        ("mid", "surface", body, "muted text on a surface"),
+        ("link", "bg", body, "link text on the page"),
+        ("link", "surface", body, "link text on a surface"),
+        ("link", "bg", ui, "focus ring / current marker on the page"),
+        ("link", "surface", ui, "focus ring on a surface"),
+        ("on_blue", "blue", body, "text on the blue fill (primary button, current item)"),
+        ("blue", "bg", ui, "blue fill as a UI mark against the page"),
+        ("amber", "bg", body, "amber text on the page"),
+        ("amber", "surface", body, "amber text on a surface"),
+        ("error", "bg", body, "error text"), ("error", "surface", body, "error text on a surface"),
+        ("warn", "bg", body, "warning text"), ("warn", "surface", body, "warning text on a surface"),
+        ("control_border", "bg", ui, "control boundary on the page"),
+        ("control_border", "surface", ui, "control boundary on a surface"),
+        ("link", "tint_blue", body, "note title on its tint"), ("ink", "tint_blue", body, "note text on its tint"),
+        ("amber", "tint_amber", body, "amber title on its tint"), ("ink", "tint_amber", body, "amber text on its tint"),
+        ("warn", "tint_warn", body, "warning title on its tint"), ("ink", "tint_warn", body, "warning text on its tint"),
+        ("error", "tint_error", body, "danger title on its tint"), ("ink", "tint_error", body, "danger text on its tint"),
         ("ink", "code_bg", body, "code text"), ("mid", "code_bg", body, "code secondary text"),
-        ("accent", "code_bg", body, "link in code surface"),
-        ("viewport_text", "viewport_bg", body, "text on the viewport canvas"),
+        ("link", "code_bg", body, "link in code surface"),
+        ("mid", "control_hover", body, "muted text on hover"), ("ink", "control_hover", body, "text on hover"),
+        ("link", "control_hover", body, "link on hover"),
     ]
     for k in SYNTAX["dark"]:
         c.append((f"syn_{k}", "code_bg", body, f"syntax colour {k} on code background"))
-    c.append(("line", "code_bg", ui, "code block boundary"))
     return c
 
 
 def check_all(toks: dict[str, dict[str, Rgb]]) -> tuple[list[str], list[str]]:
-    """Returns (report lines, failures)."""
     lines, failures = [], []
-    for mode in ("light", "dark"):
+    for mode in ("dark", "light"):
         d = derive(toks[mode], mode)
         lines.append(f"-- {mode} theme")
-        for fg, bg, need, what in checks(mode):
+        for fg, bg, need, what in checks():
             r = contrast(d[fg], d[bg])
             ok = r >= need
             lines.append(f"  {'ok  ' if ok else 'FAIL'} {r:5.2f}:1 (need {need}) {fg} {hexs(d[fg])} on {bg} "
@@ -141,33 +167,24 @@ def check_all(toks: dict[str, dict[str, Rgb]]) -> tuple[list[str], list[str]]:
     return lines, failures
 
 
-def css_block(d: dict[str, Rgb], mode: str) -> str:
-    names = {
-        "paper": "paper", "fill": "fill", "line": "line", "mid": "mid", "ink": "ink",
-        "accent": "accent", "on_accent": "on-accent", "control": "control", "error": "error",
-        "warn": "warn", "viewport_bg": "viewport-bg", "viewport_text": "viewport-text",
-        "mesh_surface": "mesh-surface", "mesh_highlight": "mesh-highlight", "cut_plane": "cut-plane",
-        "pick_marker": "pick-marker", "hairline": "hairline", "control_hover": "control-hover",
-        "tint_accent": "tint-accent", "tint_warn": "tint-warn", "tint_error": "tint-error",
-        "tint_neutral": "tint-neutral", "code_bg": "code-bg",
-    }
-    rows = [f"  --{css}: {hexs(d[key])};" for key, css in names.items()]
-    rows += [f"  --syn-{k}: {hexs(d[f'syn_{k}'])};" for k in SYNTAX[mode]]
-    rows.append(f"  color-scheme: {mode};")
+def css_block(d: dict[str, Rgb], mode: str, indent: str = "  ") -> str:
+    keys = ["bg", "surface", "hairline", "ink", "mid", "link", "blue", "on_blue", "amber", "amber_fill",
+            "error", "warn", "control_border", "control_hover", "tint_blue", "tint_amber", "tint_error",
+            "tint_warn", "code_bg"] + [k for k in d if k.startswith("chart")]
+    rows = [f"{indent}--{k.replace('_', '-')}: {hexs(d[k])};" for k in keys]
+    rows += [f"{indent}--syn-{k}: {hexs(d[f'syn_{k}'])};" for k in SYNTAX[mode]]
+    rows.append(f"{indent}color-scheme: {mode};")
     return "\n".join(rows)
 
 
 def tokens_css(toks: dict[str, dict[str, Rgb]]) -> str:
-    light = derive(toks["light"], "light")
-    dark = derive(toks["dark"], "dark")
+    """Dark is the default (the brand is dark-first); light follows the OS or the toggle."""
+    light, dark = derive(toks["light"], "light"), derive(toks["dark"], "dark")
     return (
-        "/* GENERATED by the guide build from crates/app/src/theme.rs (DARK/LIGHT). Do not edit. */\n"
-        ":root {\n" + css_block(light, "light") + "\n}\n"
-        "@media (prefers-color-scheme: dark) {\n  :root:not([data-theme=\"light\"]) {\n"
-        + css_block(dark, "dark").replace("\n  ", "\n    ").replace("  --paper", "    --paper", 1)
-        + "\n  }\n}\n"
-        ":root[data-theme=\"dark\"] {\n" + css_block(dark, "dark") + "\n}\n"
-        "@media print {\n  :root, :root[data-theme] {\n"
-        + css_block(light, "light").replace("\n  ", "\n    ").replace("  --paper", "    --paper", 1)
-        + "\n  }\n}\n"
+        "/* GENERATED by the guide build from docs/design/brand.md (+ theme.rs status colours). Do not edit. */\n"
+        ":root {\n" + css_block(dark, "dark") + "\n}\n"
+        "@media (prefers-color-scheme: light) {\n  :root:not([data-theme=\"dark\"]) {\n"
+        + css_block(light, "light", "    ") + "\n  }\n}\n"
+        ":root[data-theme=\"light\"] {\n" + css_block(light, "light") + "\n}\n"
+        "@media print {\n  :root, :root[data-theme] {\n" + css_block(light, "light", "    ") + "\n  }\n}\n"
     )

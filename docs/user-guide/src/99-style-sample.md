@@ -1,5 +1,6 @@
 ---
 title: Authoring reference
+status: REV A
 summary: How to write a chapter - file layout, Markdown conventions, figures, cross-references, callouts, math, code, citations and the index. This page is also the style guide.
 ---
 
@@ -51,11 +52,13 @@ A figure is an image in a paragraph of its own, with a caption in the brackets a
 in braces:
 
 ```markdown
-![The Geometry screen with a repaired model loaded.](img/screens/s01-geometry-populated-dark.png){#fig:s01-populated width=90% fig-alt="The Geometry screen: the model tree on the left, the repaired model in the viewport, the repair report below."}
+![The Geometry screen with a repaired model loaded.](img/screens/s01-geometry-populated-dark.png){#fig:s01-populated width=90% fig-alt="The Geometry screen: the model tree on the left, the repaired model in the viewport, the repair report below." source="Case: cylinder-2d, v0.1.0"}
 ```
 
 The caption is required and the build refuses a figure without one. `fig-alt` is the longer
-description for people who cannot see the image; when you leave it out, the caption is used.
+description for people who cannot see the image; when you leave it out, the caption is used. Add
+`source="..."` to print a mono *Source:* line under the caption for the case, data or assumptions
+behind the picture. Captions are labelled FIG 1.1 in the guide.
 Refer to a figure with `@fig:s01-populated`, which becomes a numbered link such as
 [@fig:style-screenshot]. Figures are numbered per chapter.
 
@@ -64,10 +67,10 @@ the light theme. In the web edition the page shows the one matching the reader's
 when they switch it); in the PDF the build always uses the `-light` variant. Write the path of either
 variant in the Markdown; the build finds the other.
 
-![A sample screenshot, shown in the reader's theme: this is a stand-in drawn to the application's palette, not a real screen.](img/screens/style-sample-demo-dark.png){#fig:style-screenshot width=80% fig-alt="A mock application window with a workflow bar across the top, a model tree on the left, a dark viewport containing a grey cylinder, and a status bar."}
+![A sample screenshot, shown in the reader's theme: this is a stand-in drawn to the application's palette, not a real screen.](img/screens/style-sample-demo-dark.png){#fig:style-screenshot width=80% fig-alt="A mock application window with a workflow bar across the top, a model tree on the left, a dark viewport containing a grey cylinder, and a status bar." source="Mock-up drawn to the brand palette for this guide"}
 
 Diagrams are drawn as SVG and stored in `img/figures/`. Use the palette variables of the guide
-(`currentColor` for lines and text, the accent `#1E6FA3` for emphasis) so the drawing reads in
+(`currentColor` for lines and text, the brand blue `#2F6FEB` for emphasis) so the drawing reads in
 both themes, and give it a `<title>`. The PDF build converts the SVG to PDF.
 
 ![The path from a case on disk to a solver run, drawn as an SVG diagram.](img/figures/style-sample-pipeline.svg){#fig:style-pipeline width=100% fig-alt="Four boxes joined by arrows: Case, Mesh check, Solver, Results."}
@@ -131,21 +134,22 @@ Link to an external page with a normal URL; it is marked as external in the web 
 Tables use pipe syntax, with the caption on the line after and an identifier in braces.
 
 ```markdown
-| Kind      | Colour token | Use                    |
-|:----------|:-------------|:-----------------------|
-| Note      | `accent`     | Neutral information    |
+| Kind      | Colour | Use                    |
+|:----------|:-------|:-----------------------|
+| Note      | blue   | Neutral information    |
 
-Table: Callout kinds and the theme token each is drawn with. {#tbl:style-callouts}
+Table: Callout kinds and the colour each is drawn with. {#tbl:style-callouts}
 ```
 
-| Kind | Colour token | Use |
-|:-----|:-------------|:----|
-| Note, Tip, Important | `accent` | Information, shortcuts, things not to skip |
+| Kind | Colour | Use |
+|:-----|:-------|:----|
+| Note, Tip | blue | Information, shortcuts |
+| Important | amber | Things the reader must not skip |
 | Warning | `warn` | Risk of lost work or wrong results |
 | Danger | `error` | Irreversible actions |
-| Example, See also | `line` | Self-contained examples, pointers |
+| Example, See also | neutral | Self-contained examples, pointers |
 
-Table: Callout kinds and the theme token each is drawn with. {#tbl:style-callouts}
+Table: Callout kinds and the colour each is drawn with. {#tbl:style-callouts}
 
 Keep tables narrow enough for a phone: three or four columns. A wider table scrolls sideways in the
 web edition and is set in a smaller type in the PDF.
@@ -225,6 +229,13 @@ Residual
 :   The imbalance left in an equation after the solver's latest iteration.
 
 [^fn-sample]: Footnotes appear at the foot of the page in the PDF and at the end of the chapter in the web edition.
+
+# Status tags {#sec:style-status}
+
+Add `status: DRAFT`, `status: REV A` or `status: VERIFIED` to a chapter's front matter to show a status
+tag beside its chapter label (this chapter is `REV A`). Use `DRAFT` while a chapter is being written,
+`REV A`, `REV B`, ... once reviewed, and `VERIFIED` only when every worked number has been reproduced
+in the application.
 
 # Accessibility checklist {#sec:style-a11y}
 

@@ -33,7 +33,7 @@
     <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
     <span class="visually-hidden">Chapters</span>
   </button>
-  <a class="brand" href="index.html" aria-label="{{ cfg.title }}, home">{% include 'partials/logo.svg.html' %}<span class="brand-title">User Guide</span></a>
+  <a class="brand" href="index.html" aria-label="{{ cfg.title }}, home">{% include 'partials/logo.svg.html' %}<span class="brand-name">StokesFOAM</span><span class="brand-title">User Guide</span></a>
 
   <div class="header-tools">
     <button class="search-btn" type="button" aria-haspopup="dialog" hidden>
@@ -104,13 +104,15 @@
 
 <footer class="site-footer">
   <div class="footer-inner">
-    <p class="footer-license">
+    <div class="footer-sign">
+      {% include 'partials/benny.svg.html' %}
+      <span class="footer-date">{{ cfg.git.date }}</span>
       <a href="{{ license_url }}">{{ license_name }}</a>
-      &middot; <a href="license.html">Full text</a>
-      &middot; <a href="{{ cfg.repository }}">Source repository</a>
-    </p>
-    <p class="footer-note">StokesFOAM is released under the {{ license_name }}. OpenFOAM is a separate GPL program, driven as an external process.</p>
-    <p class="footer-meta">StokesFOAM User Guide v{{ cfg.version }} &middot; built {{ cfg.git.date }} from <code>{{ cfg.git.sha }}</code></p>
+      <a href="license.html">Licence text</a>
+      <a href="{{ cfg.repository }}">Source repository</a>
+    </div>
+    <p>StokesFOAM is released under the {{ license_name }}. OpenFOAM is a separate GPL program, driven as an external process.</p>
+    <p class="footer-meta">User Guide v{{ cfg.version }} &middot; built from <code>{{ cfg.git.sha }}</code></p>
   </div>
 </footer>
 

@@ -20,6 +20,7 @@ SITE_DIR = GUIDE_DIR / "site"
 SRC_DIR = GUIDE_DIR / "src"
 BUILD_DIR = GUIDE_DIR / "_build"
 THEME_RS = REPO_ROOT / "crates" / "app" / "src" / "theme.rs"
+BRAND_MD = REPO_ROOT / "docs" / "design" / "brand.md"
 
 
 class BuildError(Exception):
@@ -113,6 +114,7 @@ class Chapter:
     kind: str               # "front" | "chapter" | "appendix" | "back"
     generated: bool = False
     summary: str = ""
+    status: str = ""
     number: str = ""        # filled by the content stage: "3", "A", ""
     title_plain: str = ""
     blocks: list[Any] = dataclasses.field(default_factory=list)
@@ -223,6 +225,7 @@ def load_config() -> Config:
         seen_slugs.add(slug)
         return Chapter(slug=slug, title_md=str(title), file=fname, path=fpath, part_index=part_index,
                        kind=ckind, summary=str(meta.get("summary", "")).strip(),
+                       status=str(meta.get("status", "")).strip().upper(),
                        page=f"{slug}.html")
 
     front = [c for e in raw.get("front", []) or [] if (c := make_chapter(e, None, "front"))]

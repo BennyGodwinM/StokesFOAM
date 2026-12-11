@@ -143,6 +143,11 @@ def postprocess(ch: Chapter, fragment: str, edit_base: str | None) -> Page:
             a["class"] = a.get("class", []) + ["external"]
             a["rel"] = "noopener"
 
+    # MathML: single-character identifiers are italic (the font has no math-italic alphabet)
+    for mi in soup.find_all('mi'):
+        if not mi.get('mathvariant') and len(mi.get_text()) == 1 and mi.get_text().isalpha():
+            mi['class'] = mi.get('class', []) + ['v']
+
     # footnotes
     for sec in soup.select("section.footnotes"):
         sec["aria-label"] = "Footnotes"
@@ -420,7 +425,7 @@ def build_html(cfg: Config, chapters: list[Chapter], facts: dict[str, Any], toks
 
     env = _env()
     lic_name, lic_url = license_info(cfg)
-    theme_colors = {"light": tokens.hexs(toks["light"]["paper"]), "dark": tokens.hexs(toks["dark"]["paper"])}
+    theme_colors = {"light": tokens.hexs(toks["light"]["bg"]), "dark": tokens.hexs(toks["dark"]["bg"])}
     dl = []
     for key, (label, fname) in {"pdf": ("Download PDF", "StokesFOAM-User-Guide.pdf"),
                                 "latex": ("LaTeX source (zip)", "StokesFOAM-User-Guide-latex.zip")}.items():

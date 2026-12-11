@@ -342,13 +342,32 @@ local function pass_b_header(h)
   return h
 end
 
+local function add_source(cap_blocks, src)
+  if not src or src == '' or #cap_blocks == 0 then return end
+  local c = cap_blocks[1].content
+  if TARGET == 'latex' then
+    c:insert(pandoc.RawInline('latex', '\\\\[2pt]{\\footnotesize\\ttfamily '))
+    c:insert(pandoc.Str('Source: ' .. src))
+    c:insert(pandoc.RawInline('latex', '}'))
+  else
+    c:insert(pandoc.Span({pandoc.Str('Source: ' .. src)}, pandoc.Attr('', {'fig-source'})))
+  end
+end
+
 local function pass_b_figure(f)
+  local img = nil
+  f:walk({Image = function(i) img = img or i end})
+  if img then
+    add_source(f.caption.long, img.attributes['source'])
+    img.attributes['source'] = nil
+    f = f:walk({Image = function(i) i.attributes['source'] = nil; return i end})
+  end
   local num = f.attributes['data-num']
   if TARGET == 'html' and num then
     local cap = f.caption.long
     if #cap > 0 and (cap[1].t == 'Plain' or cap[1].t == 'Para') then
-      local lab = pandoc.Span({pandoc.Str('Figure ' .. num)}, pandoc.Attr('', {'caption-label'}))
-      cap[1].content:insert(1, pandoc.Str('. '))
+      local lab = pandoc.Span({pandoc.Str('FIG ' .. num)}, pandoc.Attr('', {'caption-label'}))
+      cap[1].content:insert(1, pandoc.Space())
       cap[1].content:insert(1, lab)
     end
   end
@@ -360,8 +379,8 @@ local function pass_b_table(t)
   if TARGET == 'html' and num then
     local cap = t.caption.long
     if #cap > 0 and (cap[1].t == 'Plain' or cap[1].t == 'Para') then
-      local lab = pandoc.Span({pandoc.Str('Table ' .. num)}, pandoc.Attr('', {'caption-label'}))
-      cap[1].content:insert(1, pandoc.Str('. '))
+      local lab = pandoc.Span({pandoc.Str('TBL ' .. num)}, pandoc.Attr('', {'caption-label'}))
+      cap[1].content:insert(1, pandoc.Space())
       cap[1].content:insert(1, lab)
     end
   end
