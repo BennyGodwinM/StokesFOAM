@@ -1,0 +1,46 @@
+name: Changelog
+
+# Every PR to develop records its change: it edits CHANGELOG.md (an entry under
+# [Unreleased]) or carries the "changelog: skip" label (docs/CI/tests-only changes).
+# See docs/release-process.md. Runs on ubuntu-latest: it only reads the diff, so it is cheap and
+# runs even for docs-only PRs (unlike ci.yml).
+on:
+  pull_request:
+    branches: [develop]
+    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: changelog-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  changelog:
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Skip label present
+        if: "contains(github.event.pull_request.labels.*.name, 'changelog: skip')"
+        run: |
+          echo "PR is labelled 'changelog: skip'; no CHANGELOG entry needed."
+
+      - uses: actions/checkout@v4
+        if: "!contains(github.event.pull_request.labels.*.name, 'changelog: skip')"
+        with:
+          fetch-depth: 0
+
+      - name: CHANGELOG.md changed
+        if: "!contains(github.event.pull_request.labels.*.name, 'changelog: skip')"
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if git diff --name-only "$BASE_SHA...$HEAD_SHA" | grep -qx 'CHANGELOG.md'; then
+            echo "CHANGELOG.md is updated."
+          else
+            echo "::error file=CHANGELOG.md::This PR does not change CHANGELOG.md. Add an entry under '## [Unreleased]' (see docs/release-process.md), or add the label 'changelog: skip' if it changes only docs, CI or tests."
+            exit 1
+          fi
