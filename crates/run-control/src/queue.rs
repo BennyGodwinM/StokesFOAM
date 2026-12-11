@@ -292,6 +292,7 @@ impl RunQueue {
                 let control = SweepControl {
                     cancel: Arc::clone(&stop),
                     case_timeout: None,
+                    cores: 1,
                 };
                 let backend = make_backend();
                 let outcome = crate::sweep::run_one_case(

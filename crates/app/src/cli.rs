@@ -445,6 +445,7 @@ pub fn run_script(file: &str, options: &HeadlessOptions) -> i32 {
     let control = run_control::sweep::SweepControl {
         cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         case_timeout: sweep.case_timeout,
+        cores: sweep.cores_per_case,
     };
     install_ctrl_c(std::sync::Arc::clone(&control.cancel));
     if let Some(timeout) = sweep.case_timeout {
