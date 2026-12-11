@@ -3205,6 +3205,7 @@ impl StokesFoamApp {
                 if button.clicked() {
                     self.open_import_dialog();
                 }
+                self.geometry.render_import_unit(ui);
                 match crate::recent_projects::render(ui, &self.recent_projects) {
                     Some(RecentAction::Open(entry)) => {
                         self.project_banner = self.load_project(&entry.dir, &entry.name).err();
