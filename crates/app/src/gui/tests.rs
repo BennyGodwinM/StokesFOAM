@@ -14246,3 +14246,117 @@ fn test_phy_23_missing_boundary_condition_blocks_the_solver_start() {
         app.run_monitoring.error
     );
 }
+
+/// UX Baseline "Destructive actions": Given a solved case whose 0/U was then edited in a text
+/// editor, When Solve is clicked again, Then "Overwrite edited case files?" names 0/U and
+/// nothing is written; Escape (the safe option) keeps the edit; "Overwrite" replaces it.
+#[test]
+fn test_destructive_solve_asks_before_overwriting_hand_edited_case_files() {
+    use crate::screens::case_setup_wizard::OVERWRITE_DIALOG_TITLE;
+    use case_writer::wizard_state::PatchRole;
+    let dir = unique_dir("s03-overwrite");
+    let case_dir = dir.join("case");
+    let mut app = test_app();
+    project_in(
+        &mut app,
+        &dir,
+        "Overwrite Study",
+        crate::project::Units::Meters,
+    );
+    meshing::case_writer::write_case(
+        &case_dir,
+        &geometry::stl::parse_bytes(closed_cube_stl().as_bytes()).unwrap(),
+        meshing::case_writer::LengthUnit::Metre,
+        &geometry::domain::DomainBox {
+            upstream_chords: 2.0,
+            downstream_chords: 4.0,
+        },
+        &[],
+        &geometry::patch::PatchSet::default(),
+        [-1.0, 0.5, 0.5],
+        &meshing::resolution_defaults::default_settings(
+            &geometry::stl::parse_bytes(closed_cube_stl().as_bytes()).unwrap(),
+            &geometry::patch::PatchSet::default(),
+        ),
+    )
+    .unwrap();
+    app.mesh.case_dir = case_dir.clone();
+    app.mesh.override_recorded = true;
+    let set_up = |app: &mut StokesFoamApp| {
+        app.case_setup.start(
+            SolverFamily::SteadyIncompressibleRans,
+            &[
+                MeshPatch {
+                    name: "wing".to_string(),
+                    patch_type: Some("wall".to_string()),
+                },
+                MeshPatch {
+                    name: "domain".to_string(),
+                    patch_type: Some("patch".to_string()),
+                },
+            ],
+        );
+        let w = &mut app.case_setup.wizard;
+        w.patch_roles[0].role = Some(PatchRole::Wall);
+        w.patch_roles[1].role = Some(PatchRole::Freestream);
+        w.inlet_velocity_text = "25".to_string();
+        w.turbulence_intensity_text = "5".to_string();
+        w.turbulence_length_scale_text = "0.01".to_string();
+        app.case_setup.step_index = 3;
+    };
+    app.with_undo_snapshot(set_up);
+    app.active_tab = 2;
+    let ctx = egui::Context::default();
+    let output = frames_until_visible(&ctx, &mut app, &["Solve"]);
+    click(&ctx, &mut app, &output, "Solve");
+    assert!(app.case_setup.solved, "{:?}", app.case_setup.error_messages);
+    assert!(
+        app.case_setup.overwrite_confirm.is_none(),
+        "a first Solve asks nothing"
+    );
+    frame(&ctx, &mut app, vec![]);
+
+    // Case Setup is open on its Review step again; meanwhile 0/U is edited in a text editor,
+    // then Solve is clicked.
+    app.case_setup.solved = false;
+    app.with_undo_snapshot(set_up);
+    let output = frames_until_visible(&ctx, &mut app, &["Solve"]);
+    let edited = "// edited by hand\ninternalField uniform (1 2 3);\n";
+    std::fs::write(case_dir.join("0/U"), edited).unwrap();
+    click(&ctx, &mut app, &output, "Solve");
+    let output = frames_until_visible(&ctx, &mut app, &[OVERWRITE_DIALOG_TITLE]);
+    assert_eq!(app.case_setup.overwrite_confirm, Some(vec!["0/U"]));
+    assert!(text_list(&output)
+        .iter()
+        .any(|t| t.contains("0/U changed outside StokesFOAM")));
+    assert!(!app.case_setup.solved);
+    assert_eq!(
+        std::fs::read_to_string(case_dir.join("0/U")).unwrap(),
+        edited
+    );
+
+    // Escape is Cancel: the edit stays.
+    frame(
+        &ctx,
+        &mut app,
+        vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+    );
+    frame(&ctx, &mut app, vec![]);
+    assert!(app.case_setup.overwrite_confirm.is_none());
+    assert_eq!(
+        std::fs::read_to_string(case_dir.join("0/U")).unwrap(),
+        edited
+    );
+
+    // Solve again, then Overwrite: the case is written from the wizard.
+    let output = frames_until_visible(&ctx, &mut app, &["Solve"]);
+    click(&ctx, &mut app, &output, "Solve");
+    let output = frames_until_visible(&ctx, &mut app, &["Overwrite"]);
+    click(&ctx, &mut app, &output, "Overwrite");
+    assert!(app.case_setup.solved, "{:?}", app.case_setup.error_messages);
+    assert_ne!(
+        std::fs::read_to_string(case_dir.join("0/U")).unwrap(),
+        edited
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

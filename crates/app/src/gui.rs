@@ -2346,6 +2346,7 @@ impl StokesFoamApp {
             || self.switch_confirm.is_some()
             || self.unrecorded_confirm_open
             || self.run_monitoring.modal_open()
+            || self.case_setup.modal_open()
             || self.history_trust.modal_open()
             || self.history_trust.convergence.modal_open()
     }
@@ -2717,6 +2718,10 @@ impl StokesFoamApp {
                 app.mesh.render_override_dialog(ctx, &dir, &name);
             }
             app.run_monitoring.render_delete_confirm(ctx);
+            if active_tab == 2 {
+                let case_dir = app.mesh.case_dir.clone();
+                app.case_setup.render_overwrite_confirm(ctx, &case_dir);
+            }
             // RUN-09: "Clear and restart" starts the run once the user has confirmed.
             if app.run_monitoring.render_restart_confirm(ctx)
                 && !app.run_monitoring.process_unconfirmed()
@@ -3076,6 +3081,7 @@ impl eframe::App for StokesFoamApp {
         self.mesh.filter_modal_input(raw_input);
         self.geometry.filter_recover_modal_input(raw_input);
         self.run_monitoring.filter_modal_input(raw_input);
+        self.case_setup.filter_modal_input(raw_input);
         self.history_trust.filter_modal_input(raw_input);
         self.history_trust.convergence.filter_modal_input(raw_input);
         self.openfoam.filter_modal_input(raw_input);
@@ -3328,6 +3334,8 @@ impl StokesFoamApp {
     fn render_case_setup_wizard(&mut self, ui: &mut egui::Ui) {
         // TOR-03-vR41Xtr / TOR-03-M4puXO2: lengths are entered in the project's unit.
         self.case_setup.length_unit = self.geometry.length_units().map(Into::into);
+        // Destructive actions: Solve asks before overwriting files edited outside StokesFOAM.
+        self.case_setup.files_as_written = self.case_files_as_written.clone();
         self.case_setup.render_screen(
             ui,
             &self.mesh.case_dir,
