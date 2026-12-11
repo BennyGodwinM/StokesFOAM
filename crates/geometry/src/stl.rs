@@ -77,7 +77,14 @@ fn is_binary_stl(bytes: &[u8]) -> bool {
     // ASCII parser — doing so would feed binary bytes to a UTF-8 line reader and surface a
     // confusing "invalid UTF-8" error instead of a binary-specific one. Only treat it as ASCII
     // when the whole file is both introduced by "solid" and valid UTF-8 text.
-    let starts_with_solid = bytes[..5.min(bytes.len())].eq_ignore_ascii_case(b"solid");
+    // A UTF-8 byte-order mark or leading whitespace (both common in Windows CAD exports) comes
+    // before "solid" in an otherwise ordinary ASCII file, so skip them before testing.
+    let text = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    let text = &text[text
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(text.len())..];
+    let starts_with_solid = text.len() >= 5 && text[..5].eq_ignore_ascii_case(b"solid");
     !(starts_with_solid && std::str::from_utf8(bytes).is_ok())
 }
 
@@ -129,7 +136,7 @@ fn parse_binary(bytes: &[u8], cancelled: &AtomicBool) -> Result<TriangleMesh, St
                     .read_f32::<LittleEndian>()
                     .map_err(|e| StlError::Malformed(e.to_string()))?;
             }
-            *slot = weld_vertex(&mut vertices, &mut index_of, v);
+            *slot = weld_vertex(&mut vertices, &mut index_of, v)?;
         }
         // Attribute byte count (2 bytes), unused.
         cursor
@@ -174,7 +181,7 @@ fn parse_ascii(bytes: &[u8], cancelled: &AtomicBool) -> Result<TriangleMesh, Stl
                 &mut vertices,
                 &mut index_of,
                 [coords[0], coords[1], coords[2]],
-            );
+            )?;
             current.push(idx);
         } else if trimmed.starts_with("endfacet") {
             if current.len() != 3 {
@@ -186,6 +193,15 @@ fn parse_ascii(bytes: &[u8], cancelled: &AtomicBool) -> Result<TriangleMesh, Stl
             triangles.push([current[0], current[1], current[2]]);
             current.clear();
         }
+    }
+
+    // A file cut off mid-facet (e.g. a partial copy) would otherwise import "successfully" with
+    // its last triangle silently missing.
+    if !current.is_empty() {
+        return Err(StlError::Malformed(format!(
+            "file ends inside a facet ({} of 3 vertices read, no endfacet)",
+            current.len()
+        )));
     }
 
     if triangles.is_empty() {
@@ -203,19 +219,32 @@ fn parse_ascii(bytes: &[u8], cancelled: &AtomicBool) -> Result<TriangleMesh, Stl
 /// Welds a vertex position to an existing index if an (bit-identical) vertex already exists,
 /// so triangles sharing an edge in the source file actually share indices — required for the
 /// watertight check's edge-adjacency counting to work at all.
+///
+/// `-0.0` is folded into `0.0` first: many exporters write `-0.000000e+00` for one facet and `0`
+/// for its neighbour, and the two have different bit patterns, which would otherwise split a
+/// shared vertex and report a closed body as open. Non-finite coordinates (`inf`, `nan`, or the
+/// equivalent bit patterns in a binary file) are rejected: they poison the bounding box and the
+/// wrap/meshing grid sizing downstream.
 fn weld_vertex(
     vertices: &mut Vec<[f32; 3]>,
     index_of: &mut HashMap<[u32; 3], u32>,
     v: [f32; 3],
-) -> u32 {
+) -> Result<u32, StlError> {
+    if v.iter().any(|c| !c.is_finite()) {
+        return Err(StlError::Malformed(format!(
+            "vertex coordinate is not a finite number: {} {} {}",
+            v[0], v[1], v[2]
+        )));
+    }
+    let v = v.map(|c| if c == 0.0 { 0.0 } else { c });
     let key = [v[0].to_bits(), v[1].to_bits(), v[2].to_bits()];
     if let Some(&idx) = index_of.get(&key) {
-        return idx;
+        return Ok(idx);
     }
     let idx = vertices.len() as u32;
     vertices.push(v);
     index_of.insert(key, idx);
-    idx
+    Ok(idx)
 }
 
 /// TOR-01-fYqRRO5: a file extension this importer supports. Only `.stl` for now — STEP has no
@@ -447,5 +476,68 @@ endsolid bad
 
         assert_eq!(read_back.triangles.len(), 1);
         assert_eq!(read_back.vertices.len(), 3);
+    }
+
+    /// `-0.0` and `0.0` are the same point: a facet written with `-0.000000e+00` must share its
+    /// vertex with a neighbour written with `0`, or a closed body reads as open.
+    #[test]
+    fn test_negative_zero_welds_to_positive_zero() {
+        let text = ASCII_TETRAHEDRON.replacen("vertex 0 0 0", "vertex -0.000000e+00 0 -0", 1);
+        let mesh = parse_bytes(text.as_bytes()).expect("parse should succeed");
+        assert_eq!(mesh.vertices.len(), 4);
+        assert!(mesh
+            .vertices
+            .iter()
+            .flatten()
+            .all(|c| !(c.is_sign_negative() && *c == 0.0)));
+    }
+
+    #[test]
+    fn test_ascii_non_finite_coordinate_is_rejected() {
+        for bad in ["inf", "NaN", "-inf"] {
+            let text = ASCII_TETRAHEDRON.replacen("vertex 1 0 0", &format!("vertex {bad} 0 0"), 1);
+            match parse_bytes(text.as_bytes()) {
+                Err(StlError::Malformed(msg)) => assert!(msg.contains("finite"), "{msg}"),
+                other => panic!("{bad}: expected Malformed, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_binary_non_finite_coordinate_is_rejected() {
+        let mut bytes = vec![0u8; 80];
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 12]); // normal
+        for v in [[f32::NAN, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for c in v {
+                bytes.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        bytes.extend_from_slice(&[0u8; 2]);
+        assert!(matches!(parse_bytes(&bytes), Err(StlError::Malformed(_))));
+    }
+
+    /// A file cut off inside its last facet must be rejected, not imported one triangle short.
+    #[test]
+    fn test_ascii_truncated_inside_facet_is_rejected() {
+        let cut = ASCII_TETRAHEDRON
+            .rfind("    endloop")
+            .expect("fixture has an endloop");
+        match parse_bytes(ASCII_TETRAHEDRON[..cut].as_bytes()) {
+            Err(StlError::Malformed(msg)) => assert!(msg.contains("ends inside a facet"), "{msg}"),
+            other => panic!("expected Malformed, got {other:?}"),
+        }
+    }
+
+    /// A UTF-8 BOM or leading blank line before `solid` must still route an ASCII file to the
+    /// ASCII parser (the fixture is over 84 bytes, so it would otherwise be read as binary).
+    #[test]
+    fn test_ascii_with_bom_or_leading_whitespace_parses() {
+        for prefix in ["\u{FEFF}", "\r\n  ", "\u{FEFF}\n"] {
+            let text = format!("{prefix}{ASCII_TETRAHEDRON}");
+            let mesh =
+                parse_bytes(text.as_bytes()).unwrap_or_else(|e| panic!("prefix {prefix:?}: {e}"));
+            assert_eq!(mesh.triangles.len(), 4);
+        }
     }
 }
