@@ -3945,7 +3945,7 @@ impl StokesFoamApp {
             self.run_monitoring.is_running(),
         );
         add(Command::Undo, "Undo", "Ctrl+Z", Icon::Undo, true);
-        add(Command::Redo, "Redo", "Ctrl+Shift+Z", Icon::Redo, true);
+        add(Command::Redo, "Redo", "Ctrl+Y", Icon::Redo, true);
         add(
             Command::Settings,
             SETTINGS_MENU_TEXT,

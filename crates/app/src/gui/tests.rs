@@ -14199,6 +14199,8 @@ fn test_tor_06_emazp5m_a_roll_back_works_after_a_legacy_case_setup_suppression()
 }
 mod workspace_tests;
 
+mod doc_pass_tests;
+
 /// A tapered, swept NACA 0012 wing (chord along X, thickness along Z, span along Y) as ASCII
 /// STL: `stations` spanwise sections of `2 * half` profile points, closed by fan caps. The
 /// triangles come out as the sides first, then the root cap, then the tip cap.
