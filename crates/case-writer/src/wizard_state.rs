@@ -167,6 +167,20 @@ pub enum FieldId {
     DivScheme,
     GradScheme,
     LaplacianScheme,
+    /// PHY-16: the angle of attack alpha, degrees (rotation of the inflow from +x towards +z).
+    AngleOfAttack,
+    /// PHY-16: the sideslip angle beta, degrees (rotation of the inflow from +x towards +y).
+    Sideslip,
+    /// PHY-07: the number of steady iterations (`controlDict` `endTime`, `deltaT 1`).
+    Iterations,
+    /// PHY-07: the `residualControl` targets for p, U and the turbulence fields.
+    ResidualTargetP,
+    ResidualTargetU,
+    ResidualTargetTurbulence,
+    /// PHY-07: the relaxation factors for p (field), U and the turbulence fields (equations).
+    RelaxationP,
+    RelaxationU,
+    RelaxationTurbulence,
 }
 
 /// What a `FieldError` is about.
@@ -274,7 +288,79 @@ pub struct WizardState {
     /// are metres, converted once by `migrate_legacy_reference_units`.
     #[serde(default)]
     pub reference_lengths_in_project_unit: bool,
+    /// PHY-07 / PHY-16: the flow direction and the steady solver controls. Project files from
+    /// before these existed get `SolverControls::default()` — the values the case writer used to
+    /// hard-code, so an older project writes the same case it always did.
+    #[serde(default)]
+    pub controls: SolverControls,
 }
+
+/// PHY-07 / PHY-16: the flow angles and the steady pressure-velocity controls, as typed. Each is
+/// a declared default, prefilled visibly in the wizard, editable, and still validated.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct SolverControls {
+    /// Degrees.
+    pub angle_of_attack_text: String,
+    /// Degrees.
+    pub sideslip_text: String,
+    pub iterations_text: String,
+    pub residual_p_text: String,
+    pub residual_u_text: String,
+    pub residual_turbulence_text: String,
+    pub relaxation_p_text: String,
+    pub relaxation_u_text: String,
+    pub relaxation_turbulence_text: String,
+    /// PHY-07: use the SIMPLEC (`consistent yes;`) pressure-velocity coupling.
+    pub simplec: bool,
+}
+
+impl Default for SolverControls {
+    fn default() -> Self {
+        Self {
+            angle_of_attack_text: "0".into(),
+            sideslip_text: "0".into(),
+            iterations_text: "1000".into(),
+            residual_p_text: "1e-4".into(),
+            residual_u_text: "1e-5".into(),
+            residual_turbulence_text: "1e-5".into(),
+            relaxation_p_text: "0.3".into(),
+            relaxation_u_text: "0.7".into(),
+            relaxation_turbulence_text: "0.7".into(),
+            simplec: false,
+        }
+    }
+}
+
+/// PHY-07 / PHY-16: the validated flow direction and steady solver controls.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SolverSettings {
+    pub angle_of_attack_deg: f64,
+    pub sideslip_deg: f64,
+    pub iterations: u64,
+    pub residual_p: f64,
+    pub residual_u: f64,
+    pub residual_turbulence: f64,
+    pub relaxation_p: f64,
+    pub relaxation_u: f64,
+    pub relaxation_turbulence: f64,
+    pub simplec: bool,
+}
+
+/// PHY-16: the unit inflow direction for angle of attack `alpha` and sideslip `beta` (degrees),
+/// in the meshing domain's axes (x downstream along the chord, y span, z up):
+/// `(cos α cos β, sin β, sin α cos β)`. α rotates the flow from +x towards +z (positive α gives
+/// a positive lift component along +z); β rotates it from +x towards +y. The vector is unit
+/// length for every α and β.
+pub fn flow_direction(alpha_deg: f64, beta_deg: f64) -> [f64; 3] {
+    let (a, b) = (alpha_deg.to_radians(), beta_deg.to_radians());
+    [a.cos() * b.cos(), b.sin(), a.sin() * b.cos()]
+}
+
+/// The largest angle of attack or sideslip the wizard accepts, degrees (exclusive).
+pub const MAX_FLOW_ANGLE_DEG: f64 = 90.0;
+/// The most steady iterations the wizard accepts.
+pub const MAX_ITERATIONS: u64 = 10_000_000;
 
 /// TOR-03-hwXMIep: a drag or lift direction shorter than this cannot define a coefficient.
 pub const MIN_DIRECTION_LENGTH: f64 = 1e-9;
@@ -359,6 +445,104 @@ pub fn significant_text(value: f64) -> String {
 
 /// Parses one strictly positive, finite physical value, naming the problem and the fix on
 /// failure. `max` is an inclusive upper bound where the quantity has one.
+/// PHY-16: an angle in degrees strictly between -90 and 90.
+fn parse_angle(text: &str, id: FieldId, name: &str) -> Result<f64, FieldError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(FieldError::field(
+            id,
+            format!("{name} is required. Enter a value in degrees, e.g. 0."),
+        ));
+    }
+    match trimmed.parse::<f64>() {
+        Ok(v) if v.is_finite() && v.abs() < MAX_FLOW_ANGLE_DEG => Ok(v),
+        Ok(v) if v.is_finite() => Err(FieldError::field(
+            id,
+            format!(
+                "{name} must be between -{MAX_FLOW_ANGLE_DEG} and {MAX_FLOW_ANGLE_DEG} degrees. \
+                 Enter a smaller angle, e.g. 5."
+            ),
+        )),
+        _ => Err(FieldError::field(
+            id,
+            format!("{name} must be a number. Enter a number in degrees, e.g. 5."),
+        )),
+    }
+}
+
+/// PHY-07: a whole number of iterations, 1 to `MAX_ITERATIONS`.
+fn parse_iterations(text: &str) -> Result<u64, FieldError> {
+    let id = FieldId::Iterations;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(FieldError::field(
+            id,
+            "Number of iterations is required. Enter a whole number, e.g. 1000.".to_string(),
+        ));
+    }
+    match trimmed.parse::<u64>() {
+        Ok(n) if (1..=MAX_ITERATIONS).contains(&n) => Ok(n),
+        _ => Err(FieldError::field(
+            id,
+            format!(
+                "Number of iterations must be a whole number from 1 to {MAX_ITERATIONS}. \
+                 Enter a value such as 1000."
+            ),
+        )),
+    }
+}
+
+/// PHY-07: a value in the open-closed range (0, `max`]: residual targets use `max` < 1 (a target
+/// of 1 or more stops the run at once), relaxation factors use `max` = 1.
+fn parse_fraction(
+    text: &str,
+    id: FieldId,
+    name: &str,
+    example: &str,
+    max: f64,
+    max_inclusive: bool,
+) -> Result<f64, FieldError> {
+    let trimmed = text.trim();
+    let value = match trimmed.parse::<f64>() {
+        _ if trimmed.is_empty() => {
+            return Err(FieldError::field(
+                id,
+                format!("{name} is required. Enter a value such as {example}."),
+            ))
+        }
+        Ok(v) if v.is_finite() && v > 0.0 => v,
+        Ok(v) if v.is_finite() => {
+            return Err(FieldError::field(
+                id,
+                format!("{name} must be greater than 0. Enter a value such as {example}."),
+            ))
+        }
+        _ => {
+            return Err(FieldError::field(
+                id,
+                format!("{name} must be a number. Enter a value such as {example}."),
+            ))
+        }
+    };
+    let too_big = if max_inclusive {
+        value > max
+    } else {
+        value >= max
+    };
+    if too_big {
+        let bound = if max_inclusive {
+            "at most"
+        } else {
+            "less than"
+        };
+        return Err(FieldError::field(
+            id,
+            format!("{name} must be {bound} {max}. Enter a value such as {example}."),
+        ));
+    }
+    Ok(value)
+}
+
 fn parse_positive(
     text: &str,
     id: FieldId,
@@ -607,8 +791,111 @@ impl WizardState {
     /// and moment references. `unit` is the project's length unit.
     pub fn boundary_condition_errors(&self, unit: Option<LengthUnit>) -> Vec<FieldError> {
         let mut errors = self.physical_inputs().err().unwrap_or_default();
+        errors.extend(self.flow_angle_errors());
         errors.extend(self.force_references(unit).err().unwrap_or_default());
         errors
+    }
+
+    /// PHY-16: the angle of attack and sideslip errors (Boundary Conditions step).
+    pub fn flow_angle_errors(&self) -> Vec<FieldError> {
+        [
+            parse_angle(
+                &self.controls.angle_of_attack_text,
+                FieldId::AngleOfAttack,
+                "Angle of attack",
+            )
+            .err(),
+            parse_angle(
+                &self.controls.sideslip_text,
+                FieldId::Sideslip,
+                "Sideslip angle",
+            )
+            .err(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    /// PHY-07: the solver-control errors (Numerics step), in on-screen order.
+    pub fn solver_control_errors(&self) -> Vec<FieldError> {
+        self.solver_settings().err().unwrap_or_default()
+    }
+
+    /// PHY-07 / PHY-16: the validated flow angles and solver controls; every failure is reported.
+    pub fn solver_settings(&self) -> Result<SolverSettings, Vec<FieldError>> {
+        let c = &self.controls;
+        let alpha = parse_angle(
+            &c.angle_of_attack_text,
+            FieldId::AngleOfAttack,
+            "Angle of attack",
+        );
+        let beta = parse_angle(&c.sideslip_text, FieldId::Sideslip, "Sideslip angle");
+        let iterations = parse_iterations(&c.iterations_text);
+        let residual = |text: &str, id, name| parse_fraction(text, id, name, "1e-5", 1.0, false);
+        let relaxation = |text: &str, id, name| parse_fraction(text, id, name, "0.7", 1.0, true);
+        let rp = residual(
+            &c.residual_p_text,
+            FieldId::ResidualTargetP,
+            "Residual target for p",
+        );
+        let ru = residual(
+            &c.residual_u_text,
+            FieldId::ResidualTargetU,
+            "Residual target for U",
+        );
+        let rt = residual(
+            &c.residual_turbulence_text,
+            FieldId::ResidualTargetTurbulence,
+            "Residual target for the turbulence fields",
+        );
+        let xp = relaxation(
+            &c.relaxation_p_text,
+            FieldId::RelaxationP,
+            "Relaxation factor for p",
+        );
+        let xu = relaxation(
+            &c.relaxation_u_text,
+            FieldId::RelaxationU,
+            "Relaxation factor for U",
+        );
+        let xt = relaxation(
+            &c.relaxation_turbulence_text,
+            FieldId::RelaxationTurbulence,
+            "Relaxation factor for the turbulence fields",
+        );
+        match (alpha, beta, iterations, rp, ru, rt, xp, xu, xt) {
+            (Ok(a), Ok(b), Ok(n), Ok(rp), Ok(ru), Ok(rt), Ok(xp), Ok(xu), Ok(xt)) => {
+                Ok(SolverSettings {
+                    angle_of_attack_deg: a,
+                    sideslip_deg: b,
+                    iterations: n,
+                    residual_p: rp,
+                    residual_u: ru,
+                    residual_turbulence: rt,
+                    relaxation_p: xp,
+                    relaxation_u: xu,
+                    relaxation_turbulence: xt,
+                    simplec: c.simplec,
+                })
+            }
+            (a, b, n, rp, ru, rt, xp, xu, xt) => {
+                // The angles are reported by the Boundary Conditions step; the rest here.
+                let _ = (a, b);
+                Err([
+                    n.err(),
+                    rp.err(),
+                    ru.err(),
+                    rt.err(),
+                    xp.err(),
+                    xu.err(),
+                    xt.err(),
+                ]
+                .into_iter()
+                .flatten()
+                .collect())
+            }
+        }
     }
 
     /// TOR-04-PAzJ5Rl: whether any non-constraint patch has the Wall role — the patches the
@@ -741,7 +1028,7 @@ impl WizardState {
         }))
     }
 
-    /// The Numerics step's errors.
+    /// The Numerics step's errors: the schemes, then the PHY-07 solver controls.
     pub fn numerics_errors(&self) -> Vec<FieldError> {
         [
             scheme_error(
@@ -765,6 +1052,7 @@ impl WizardState {
         ]
         .into_iter()
         .flatten()
+        .chain(self.solver_control_errors())
         .collect()
     }
 
@@ -833,7 +1121,7 @@ impl WizardState {
 /// by. The first `PHYSICAL_HISTORY_FIELDS` are the fluid/inflow values; the force and moment
 /// references follow (Epic KkBQccl: lengths in the project's unit, hence no unit in the name);
 /// the schemes are last (from `SCHEME_HISTORY_FIELDS_START`).
-pub const HISTORY_FIELDS: [(FieldId, &str); 15] = [
+pub const HISTORY_FIELDS: [(FieldId, &str); 24] = [
     (FieldId::InletVelocity, "Inlet velocity (m/s)"),
     (FieldId::TurbulenceIntensity, "Turbulence intensity (%)"),
     (
@@ -852,12 +1140,32 @@ pub const HISTORY_FIELDS: [(FieldId, &str); 15] = [
     (FieldId::DivScheme, "Divergence scheme"),
     (FieldId::GradScheme, "Gradient scheme"),
     (FieldId::LaplacianScheme, "Laplacian scheme"),
+    (FieldId::AngleOfAttack, "Angle of attack (deg)"),
+    (FieldId::Sideslip, "Sideslip angle (deg)"),
+    (FieldId::Iterations, "Number of iterations"),
+    (FieldId::ResidualTargetP, "Residual target p"),
+    (FieldId::ResidualTargetU, "Residual target U"),
+    (
+        FieldId::ResidualTargetTurbulence,
+        "Residual target turbulence",
+    ),
+    (FieldId::RelaxationP, "Relaxation factor p"),
+    (FieldId::RelaxationU, "Relaxation factor U"),
+    (
+        FieldId::RelaxationTurbulence,
+        "Relaxation factor turbulence",
+    ),
 ];
 
 /// How many leading `HISTORY_FIELDS` are the fluid/inflow values.
 pub const PHYSICAL_HISTORY_FIELDS: usize = 4;
 /// Where the scheme entries start in `HISTORY_FIELDS`.
 pub const SCHEME_HISTORY_FIELDS_START: usize = 12;
+/// Where the PHY-07 / PHY-16 flow-angle and solver-control entries start in `HISTORY_FIELDS`.
+pub const SOLVER_CONTROL_HISTORY_FIELDS_START: usize = 15;
+
+/// PHY-07: the change-history name of the SIMPLEC choice.
+pub const SIMPLEC_FIELD: &str = "SIMPLEC";
 
 /// TOR-03-U7VCOFp: the change-history name of the "Monitor forces and moments" choice.
 pub const FORCE_MONITORING_FIELD: &str = "Monitor forces and moments";
@@ -941,9 +1249,23 @@ impl WizardState {
             TURBULENCE_MODEL_FIELD.to_string(),
             self.schemes.turbulence_model.name().to_string(),
         ));
-        for (id, name) in &HISTORY_FIELDS[SCHEME_HISTORY_FIELDS_START..] {
+        for (id, name) in
+            &HISTORY_FIELDS[SCHEME_HISTORY_FIELDS_START..SOLVER_CONTROL_HISTORY_FIELDS_START]
+        {
             values.push((name.to_string(), self.field_text(*id).to_string()));
         }
+        for (id, name) in &HISTORY_FIELDS[SOLVER_CONTROL_HISTORY_FIELDS_START..] {
+            values.push((name.to_string(), self.field_text(*id).to_string()));
+        }
+        values.push((
+            SIMPLEC_FIELD.to_string(),
+            if self.controls.simplec {
+                FORCE_MONITORING_ON
+            } else {
+                FORCE_MONITORING_OFF
+            }
+            .to_string(),
+        ));
         values
     }
 
@@ -981,6 +1303,18 @@ impl WizardState {
                 _ => {
                     return Err(format!(
                         "'{value}' is not a force-monitoring choice (expected On or Off)"
+                    ))
+                }
+            };
+            return Ok(true);
+        }
+        if field == SIMPLEC_FIELD {
+            self.controls.simplec = match value {
+                FORCE_MONITORING_ON => true,
+                FORCE_MONITORING_OFF => false,
+                _ => {
+                    return Err(format!(
+                        "'{value}' is not a SIMPLEC choice (expected On or Off)"
                     ))
                 }
             };
@@ -1032,6 +1366,15 @@ impl WizardState {
             FieldId::DivScheme => &self.schemes.div_scheme,
             FieldId::GradScheme => &self.schemes.grad_scheme,
             FieldId::LaplacianScheme => &self.schemes.laplacian_scheme,
+            FieldId::AngleOfAttack => &self.controls.angle_of_attack_text,
+            FieldId::Sideslip => &self.controls.sideslip_text,
+            FieldId::Iterations => &self.controls.iterations_text,
+            FieldId::ResidualTargetP => &self.controls.residual_p_text,
+            FieldId::ResidualTargetU => &self.controls.residual_u_text,
+            FieldId::ResidualTargetTurbulence => &self.controls.residual_turbulence_text,
+            FieldId::RelaxationP => &self.controls.relaxation_p_text,
+            FieldId::RelaxationU => &self.controls.relaxation_u_text,
+            FieldId::RelaxationTurbulence => &self.controls.relaxation_turbulence_text,
         }
     }
 
@@ -1053,6 +1396,15 @@ impl WizardState {
             FieldId::DivScheme => &mut self.schemes.div_scheme,
             FieldId::GradScheme => &mut self.schemes.grad_scheme,
             FieldId::LaplacianScheme => &mut self.schemes.laplacian_scheme,
+            FieldId::AngleOfAttack => &mut self.controls.angle_of_attack_text,
+            FieldId::Sideslip => &mut self.controls.sideslip_text,
+            FieldId::Iterations => &mut self.controls.iterations_text,
+            FieldId::ResidualTargetP => &mut self.controls.residual_p_text,
+            FieldId::ResidualTargetU => &mut self.controls.residual_u_text,
+            FieldId::ResidualTargetTurbulence => &mut self.controls.residual_turbulence_text,
+            FieldId::RelaxationP => &mut self.controls.relaxation_p_text,
+            FieldId::RelaxationU => &mut self.controls.relaxation_u_text,
+            FieldId::RelaxationTurbulence => &mut self.controls.relaxation_turbulence_text,
         }
     }
 }

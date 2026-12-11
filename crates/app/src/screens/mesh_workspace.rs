@@ -319,10 +319,11 @@ impl MeshWorkspace {
         }
         self.resolution
             .sync(mesh, domain, patches, refinement_boxes);
-        let Some(settings) = self.resolution.parse_for_mesh(self.mesh_settings.layers) else {
+        let Some(mut settings) = self.resolution.parse_for_mesh(self.mesh_settings.layers) else {
             // TOR-02-YcWdTQp: the problem is shown next to its field; nothing starts.
             return false;
         };
+        settings.feature_angle_deg = self.mesh_settings.feature_angle_deg;
         if let Some(patch) = meshing::case_writer::patch_outside_domain(mesh, patches, domain) {
             self.error = Some(ErrorBanner::new(
                 format!(
@@ -1068,6 +1069,10 @@ impl MeshWorkspace {
     pub fn settings_for_save(&self) -> MeshSettings {
         self.resolution
             .parse(self.mesh_settings.layers, false)
+            .map(|mut settings| {
+                settings.feature_angle_deg = self.mesh_settings.feature_angle_deg;
+                settings
+            })
             .unwrap_or_else(|_| self.mesh_settings.clone())
     }
 
@@ -1079,6 +1084,32 @@ impl MeshWorkspace {
 
     /// TOR-02-u3UOhXx: the boundary-layer settings written for every wall patch — visible,
     /// labelled, range-limited fields (no hidden default), with the declared defaults noted.
+    /// GEO-10: the feature-edge angle snappyHexMesh's `.eMesh` is extracted at, with its
+    /// declared default labelled while it is unchanged.
+    pub fn render_feature_angle(&mut self, ui: &mut egui::Ui) {
+        let mut angle = self.mesh_settings.feature_angle();
+        ui.horizontal(|ui| {
+            let label = ui.label("Feature edge angle (deg)");
+            let changed = ui
+                .add(
+                    egui::DragValue::new(&mut angle)
+                        .range(1.0..=179.0)
+                        .speed(0.5),
+                )
+                .labelled_by(label.id)
+                .changed();
+            if changed {
+                self.mesh_settings.feature_angle_deg = Some(angle);
+            }
+        });
+        if self.mesh_settings.feature_angle_deg.is_none() {
+            ui.weak(format!(
+                "Default: {} degrees (edges whose faces meet more sharply are snapped to).",
+                geometry::features::DEFAULT_FEATURE_ANGLE_DEG
+            ));
+        }
+    }
+
     pub fn render_layer_settings(&mut self, ui: &mut egui::Ui) {
         let layers = &mut self.mesh_settings.layers;
         let defaults = meshing::case_writer::LayerSettings::default();
@@ -1596,6 +1627,7 @@ impl MeshWorkspace {
                 self.render_core_count_field(ui);
                 action.browse_zone = self.render_resolution(ui).browse_zone;
                 self.render_layer_settings(ui);
+                self.render_feature_angle(ui);
             }
             ScreenState::Loading => {
                 if !self.poll_mesh() {
@@ -1621,6 +1653,7 @@ impl MeshWorkspace {
                 self.render_core_count_field(ui);
                 action.browse_zone = self.render_resolution(ui).browse_zone;
                 self.render_layer_settings(ui);
+                self.render_feature_angle(ui);
             }
             ScreenState::Populated => {
                 if self.render_populated_state(ui).apply_fix {
@@ -1640,6 +1673,8 @@ impl MeshWorkspace {
                         self.render_core_count_field(ui);
                         action.browse_zone = self.render_resolution(ui).browse_zone;
                         self.render_layer_settings(ui);
+                        self.render_feature_angle(ui);
+                        self.render_feature_angle(ui);
                     },
                 );
             }
@@ -1669,6 +1704,39 @@ impl MeshWorkspace {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// GEO-10: the feature angle the user sets survives the save and a restore (undo, reload),
+    /// and an unset one shows its declared default.
+    #[test]
+    fn test_geo_10_feature_angle_is_saved_and_restored() {
+        let mut screen = MeshWorkspace::default();
+        assert_eq!(screen.mesh_settings.feature_angle(), 30.0);
+        let ctx = egui::Context::default();
+        let mut texts = Vec::new();
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| screen.render_feature_angle(ui));
+        });
+        for clipped in &output.shapes {
+            if let egui::Shape::Text(t) = &clipped.shape {
+                texts.push(t.galley.text().to_string());
+            }
+        }
+        assert!(
+            texts.iter().any(|t| t == "Feature edge angle (deg)"),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t.starts_with("Default: 30 degrees")),
+            "{texts:?}"
+        );
+
+        screen.mesh_settings.feature_angle_deg = Some(45.0);
+        let saved = screen.settings_for_save();
+        assert_eq!(saved.feature_angle_deg, Some(45.0));
+        let mut reopened = MeshWorkspace::default();
+        reopened.restore_settings(&saved);
+        assert_eq!(reopened.mesh_settings.feature_angle(), 45.0);
+    }
 
     /// The installation the screen tests mesh with (chosen in Settings > OpenFOAM).
     pub(crate) fn test_install() -> OpenFoamInstallation {

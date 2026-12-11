@@ -21,7 +21,8 @@
 //! **Inflow turbulence (documented formulas, all from validated wizard inputs — no defaults):**
 //! with inlet speed `U`, intensity `I` (fraction), length scale `L`, and `C_mu = 0.09`:
 //! `k = 1.5 (U I)^2`, `epsilon = C_mu^0.75 k^1.5 / L`, `omega = k^0.5 / (C_mu^0.25 L)`.
-//! The inflow direction is +x, the meshing domain's chord/upstream axis.
+//! The inflow direction is `wizard_state::flow_direction(α, β)` — +x (the meshing domain's
+//! chord axis) at zero angle of attack and sideslip (PHY-16).
 //!
 //! The dict text follows documented OpenFOAM syntax; confirming a real `simpleFoam` run on it is
 //! the project's nightly WSL2 validation gate (CLAUDE.md "Verification & Quality Gates"), not a
@@ -29,8 +30,8 @@
 
 use crate::units::LengthUnit;
 use crate::wizard_state::{
-    ErrorLocation, FieldError, ForceReferences, PatchAssignment, PatchRole, PhysicalInputs,
-    TurbulenceModel, WizardState,
+    flow_direction, ErrorLocation, FieldError, ForceReferences, PatchAssignment, PatchRole,
+    PhysicalInputs, SolverSettings, TurbulenceModel, WizardState,
 };
 use std::path::Path;
 
@@ -73,6 +74,7 @@ pub fn write_case(
     let mut errors = state.all_errors(unit);
     // Its errors, if any, are already in `errors`.
     let inputs = state.physical_inputs().ok();
+    let settings = state.solver_settings().ok();
     let control_dict_path = case_dir.join("system/controlDict");
     if !control_dict_path.is_file() {
         errors.push(FieldError {
@@ -82,16 +84,19 @@ pub fn write_case(
                 .to_string(),
         });
     }
-    let Some(inputs) = inputs.filter(|_| errors.is_empty()) else {
+    let (Some(inputs), Some(settings)) = (inputs, settings) else {
         return Err(errors);
     };
+    if !errors.is_empty() {
+        return Err(errors);
+    }
 
     let model = state.schemes.turbulence_model;
     let turbulence = inflow_turbulence(&inputs);
 
     let mut files: Vec<(&str, String)> = vec![
         ("system/fvSchemes", fv_schemes_text(state)),
-        ("system/fvSolution", fv_solution_text(model)),
+        ("system/fvSolution", fv_solution_text(model, &settings)),
         (
             "constant/transportProperties",
             transport_properties_text(&inputs),
@@ -105,7 +110,7 @@ pub fn write_case(
             turbulence_properties_text(model),
         ),
         ("constant/momentumTransport", momentum_transport_text(model)),
-        ("0/U", velocity_field_text(state, &inputs)),
+        ("0/U", velocity_field_text(state, &inputs, &settings)),
         ("0/p", pressure_field_text(state)),
         ("0/k", turbulence_field_text(state, "k", turbulence.k)),
         ("0/nut", nut_field_text(state)),
@@ -132,6 +137,13 @@ pub fn write_case(
         .map_err(|e| io_error("system/controlDict", e))?;
     let control_dict = ensure_top_level_entry(control_dict, "application", "simpleFoam");
     let control_dict = ensure_top_level_entry(control_dict, "solver", "incompressibleFluid");
+    // PHY-07: the user's iteration count is the steady run's end time (deltaT 1).
+    let control_dict =
+        set_top_level_entry(control_dict, "endTime", &settings.iterations.to_string());
+    let control_dict = set_top_level_entry(control_dict, "deltaT", "1");
+    // RUN-08: the solver re-reads controlDict mid-run, so end time, write interval and time
+    // step can be changed while it runs.
+    let control_dict = set_top_level_entry(control_dict, "runTimeModifiable", "true");
     std::fs::write(&control_dict_path, &control_dict)
         .map_err(|e| io_error("system/controlDict", e))?;
 
@@ -533,6 +545,33 @@ fn io_error(relative: &str, e: std::io::Error) -> Vec<FieldError> {
     }]
 }
 
+/// Sets the top-level (unindented) `key value;` line, replacing its value, or appends one.
+fn set_top_level_entry(text: String, key: &str, value: &str) -> String {
+    let is_entry = |line: &str| {
+        line.strip_prefix(key)
+            .is_some_and(|rest| rest.starts_with([' ', '\t']))
+    };
+    if !text.lines().any(is_entry) {
+        return ensure_top_level_entry(text, key, value);
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    for line in text.split_inclusive('\n') {
+        if is_entry(line) {
+            let newline = if line.ends_with("\r\n") {
+                "\r\n"
+            } else if line.ends_with('\n') {
+                "\n"
+            } else {
+                ""
+            };
+            out.push_str(&format!("{key:<15} {value};{newline}"));
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
 /// Appends `key value;` unless `text` already has a top-level line starting with `key`.
 fn ensure_top_level_entry(mut text: String, key: &str, value: &str) -> String {
     let present = text.lines().any(|line| {
@@ -543,7 +582,7 @@ fn ensure_top_level_entry(mut text: String, key: &str, value: &str) -> String {
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
         }
-        text.push_str(&format!("{key:<16}{value};\n"));
+        text.push_str(&format!("{key:<15} {value};\n"));
     }
     text
 }
@@ -579,7 +618,10 @@ fn fv_schemes_text(state: &WizardState) -> String {
     )
 }
 
-fn fv_solution_text(model: TurbulenceModel) -> String {
+/// PHY-07: the residual targets and relaxation factors are the user's values, written exactly as
+/// entered (Rust's shortest round-trip form of the parsed number), and SIMPLEC adds
+/// `consistent yes;` to the pressure-velocity loop.
+fn fv_solution_text(model: TurbulenceModel, settings: &SolverSettings) -> String {
     let dissipation = model.dissipation_field();
     let smooth = |field: &str, tolerance: &str| {
         format!(
@@ -589,14 +631,29 @@ fn fv_solution_text(model: TurbulenceModel) -> String {
     // The same pressure-velocity controls under both names: v2406's simpleFoam reads `SIMPLE`,
     // OpenFOAM 11's incompressibleFluid module reads `PIMPLE`. `pRefCell`/`pRefValue` are read
     // only when no patch fixes the pressure level.
+    let consistent = if settings.simplec {
+        "    consistent yes;\n"
+    } else {
+        ""
+    };
+    let (rp, ru, rt) = (
+        settings.residual_p,
+        settings.residual_u,
+        settings.residual_turbulence,
+    );
     let loop_controls = format!(
-        "{{\n    nNonOrthogonalCorrectors 0;\n    pRefCell 0;\n    pRefValue 0;\n    residualControl\n    {{\n        p 1e-4;\n        U 1e-5;\n        k 1e-5;\n        {dissipation} 1e-5;\n    }}\n}}\n"
+        "{{\n    nNonOrthogonalCorrectors 0;\n{consistent}    pRefCell 0;\n    pRefValue 0;\n    residualControl\n    {{\n        p {rp:e};\n        U {ru:e};\n        k {rt:e};\n        {dissipation} {rt:e};\n    }}\n}}\n"
+    );
+    let (xp, xu, xt) = (
+        settings.relaxation_p,
+        settings.relaxation_u,
+        settings.relaxation_turbulence,
     );
     format!(
         "{header}solvers\n{{\n    p\n    {{\n        solver GAMG;\n        smoother GaussSeidel;\n        tolerance 1e-06;\n        relTol 0.1;\n    }}\n{u}{k}{d}}}\n\n\
          SIMPLE\n{loop_controls}\n\
          PIMPLE\n{loop_controls}\n\
-         relaxationFactors\n{{\n    fields\n    {{\n        p 0.3;\n    }}\n    equations\n    {{\n        U 0.7;\n        k 0.7;\n        {dissipation} 0.7;\n    }}\n}}\n",
+         relaxationFactors\n{{\n    fields\n    {{\n        p {xp};\n    }}\n    equations\n    {{\n        U {xu};\n        k {xt};\n        {dissipation} {xt};\n    }}\n}}\n",
         header = foam_file_header("dictionary", "fvSolution"),
         u = smooth("U", "1e-08"),
         k = smooth("k", "1e-08"),
@@ -673,8 +730,26 @@ fn field_file(class: &str, object: &str, dims: &str, internal: &str, boundary: S
     )
 }
 
-fn velocity_field_text(state: &WizardState, inputs: &PhysicalInputs) -> String {
-    let u = format!("({} 0 0)", inputs.inlet_velocity_mps);
+/// PHY-16: the freestream velocity vector `|U| · flow_direction(α, β)`, m/s.
+pub fn inflow_velocity(inputs: &PhysicalInputs, settings: &SolverSettings) -> [f64; 3] {
+    let d = flow_direction(settings.angle_of_attack_deg, settings.sideslip_deg);
+    d.map(|c| inputs.inlet_velocity_mps * c)
+}
+
+/// An OpenFOAM vector; a component that is zero to rounding (|c| < 1e-12 |U|) is written 0 so
+/// a zero angle gives exactly the axis-aligned `(U 0 0)`.
+fn foam_vector(v: [f64; 3]) -> String {
+    let scale = v.iter().fold(0.0_f64, |m, c| m.max(c.abs()));
+    let c = |x: f64| if x.abs() < 1e-12 * scale { 0.0 } else { x };
+    format!("({} {} {})", c(v[0]), c(v[1]), c(v[2]))
+}
+
+fn velocity_field_text(
+    state: &WizardState,
+    inputs: &PhysicalInputs,
+    settings: &SolverSettings,
+) -> String {
+    let u = foam_vector(inflow_velocity(inputs, settings));
     let boundary = patch_boundary_entries(state, |role| {
         match role {
         PatchRole::Inlet => format!("        type fixedValue;\n        value uniform {u};\n"),
@@ -816,7 +891,7 @@ pub fn append_force_coeffs_function_object(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wizard_state::{MeshPatch, SolverFamily};
+    use crate::wizard_state::{FieldId, MeshPatch, SolverFamily};
     use std::sync::atomic::{AtomicU32, Ordering};
 
     fn unique_dir(label: &str) -> std::path::PathBuf {
@@ -1873,6 +1948,180 @@ mod tests {
 
     /// TOR-02-beIdTso / TOR-04-RGQuJRC: the written `decomposeParDict` names exactly the given
     /// core count.
+    /// PHY-16.1: alpha 5 and beta 2 degrees give inlet velocity components within 1e-6
+    /// relative error of the hand calculation U·(cos α cos β, sin β, sin α cos β), written into
+    /// 0/U for the inlet's fixedValue and the freestream patch.
+    #[test]
+    fn test_phy_16_angle_of_attack_and_sideslip_give_hand_calculated_components() {
+        let dir = meshed_case_dir("phy16");
+        let mut state = valid_state();
+        state.controls.angle_of_attack_text = "5".into();
+        state.controls.sideslip_text = "2".into();
+        write_case(&dir, &state, M).expect("valid state writes");
+        // Hand calculation, U = 20 m/s: cos 5° = 0.9961946981, sin 5° = 0.0871557427,
+        // cos 2° = 0.9993908270, sin 2° = 0.0348994967.
+        let hand = [
+            20.0 * 0.996_194_698_1 * 0.999_390_827_0,
+            20.0 * 0.034_899_496_7,
+            20.0 * 0.087_155_742_7 * 0.999_390_827_0,
+        ];
+        let u = read(&dir, "0/U");
+        let inlet = boundary_entry(&u, "inlet").expect("inlet entry");
+        let start = inlet.find("uniform (").expect("vector value") + "uniform (".len();
+        let end = start + inlet[start..].find(')').unwrap();
+        let written: Vec<f64> = inlet[start..end]
+            .split_whitespace()
+            .map(|c| c.parse().unwrap())
+            .collect();
+        assert_eq!(written.len(), 3);
+        for (w, h) in written.iter().zip(hand) {
+            assert!(((w - h) / h).abs() < 1e-6, "written {w}, hand {h}");
+        }
+        let freestream = boundary_entry(&u, "domain").expect("freestream entry");
+        assert!(freestream.contains(&inlet[start - "uniform (".len()..=end]));
+        // Zero angles keep the exact axis-aligned vector.
+        let mut zero = valid_state();
+        zero.controls.angle_of_attack_text = "0".into();
+        zero.controls.sideslip_text = "0".into();
+        write_case(&dir, &zero, M).unwrap();
+        assert!(read(&dir, "0/U").contains("internalField uniform (20 0 0);"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// PHY-16: the flow direction is a unit vector for any angle pair.
+    #[test]
+    fn test_phy_16_flow_direction_is_unit_length() {
+        for (a, b) in [(0.0, 0.0), (5.0, 2.0), (-30.0, 45.0), (89.0, -89.0)] {
+            let d = flow_direction(a, b);
+            let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            assert!((len - 1.0).abs() < 1e-12, "({a}, {b}) -> {len}");
+        }
+    }
+
+    /// PHY-07.1: the residual targets and relaxation factors in fvSolution are exactly the
+    /// values entered; SIMPLEC writes `consistent yes;`; the iteration count is the end time.
+    #[test]
+    fn test_phy_07_fv_solution_holds_exactly_the_entered_controls() {
+        let dir = meshed_case_dir("phy07");
+        let mut state = valid_state();
+        state.controls.iterations_text = "2500".into();
+        state.controls.residual_p_text = "2e-5".into();
+        state.controls.residual_u_text = "3.5e-6".into();
+        state.controls.residual_turbulence_text = "0.0001".into();
+        state.controls.relaxation_p_text = "0.25".into();
+        state.controls.relaxation_u_text = "0.8".into();
+        state.controls.relaxation_turbulence_text = "0.65".into();
+        state.controls.simplec = true;
+        write_case(&dir, &state, M).expect("valid state writes");
+        let fv = read(&dir, "system/fvSolution");
+        let entry = |key: &str, value: f64| {
+            fv.lines()
+                .filter_map(|l| l.trim().strip_prefix(&format!("{key} ")))
+                .filter_map(|v| v.trim_end_matches(';').parse::<f64>().ok())
+                .any(|v| v == value)
+        };
+        assert!(entry("p", 2e-5), "{fv}");
+        assert!(entry("U", 3.5e-6), "{fv}");
+        assert!(entry("k", 1e-4), "{fv}");
+        assert!(entry("epsilon", 1e-4) || entry("omega", 1e-4), "{fv}");
+        assert!(entry("p", 0.25), "{fv}");
+        assert!(entry("U", 0.8), "{fv}");
+        assert!(entry("k", 0.65), "{fv}");
+        assert_eq!(
+            fv.matches("consistent yes;").count(),
+            2,
+            "SIMPLE and PIMPLE"
+        );
+        let control = read(&dir, "system/controlDict");
+        assert!(control.contains("endTime         2500;"), "{control}");
+        assert_eq!(
+            control.lines().filter(|l| l.starts_with("endTime")).count(),
+            1
+        );
+        assert!(control.contains("deltaT          1;"));
+        assert!(control.contains("runTimeModifiable true;"), "{control}");
+
+        state.controls.simplec = false;
+        write_case(&dir, &state, M).unwrap();
+        assert!(!read(&dir, "system/fvSolution").contains("consistent"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// PHY-07 / PHY-16: an out-of-range control blocks the write and names the field and fix.
+    #[test]
+    fn test_phy_07_invalid_controls_block_the_write() {
+        type Breaker = fn(&mut WizardState);
+        let cases: [(Breaker, FieldId, &str); 5] = [
+            (
+                |s| s.controls.iterations_text = "0".into(),
+                FieldId::Iterations,
+                "whole number",
+            ),
+            (
+                |s| s.controls.residual_p_text = "1".into(),
+                FieldId::ResidualTargetP,
+                "less than 1",
+            ),
+            (
+                |s| s.controls.relaxation_u_text = "1.2".into(),
+                FieldId::RelaxationU,
+                "at most 1",
+            ),
+            (
+                |s| s.controls.angle_of_attack_text = "95".into(),
+                FieldId::AngleOfAttack,
+                "between",
+            ),
+            (
+                |s| s.controls.sideslip_text = "abc".into(),
+                FieldId::Sideslip,
+                "must be a number",
+            ),
+        ];
+        for (break_it, id, text) in cases {
+            let dir = meshed_case_dir("phy07-invalid");
+            let mut state = valid_state();
+            break_it(&mut state);
+            let errors = write_case(&dir, &state, M).expect_err("invalid control");
+            let error = errors
+                .iter()
+                .find(|e| e.location == ErrorLocation::Field(id))
+                .unwrap_or_else(|| panic!("{id:?} not reported: {errors:?}"));
+            assert!(error.message.contains(text), "{}", error.message);
+            assert!(
+                error.message.contains("Enter"),
+                "names the fix: {}",
+                error.message
+            );
+            assert!(!dir.join("system/fvSolution").exists());
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    /// A project file saved before PHY-07 / PHY-16 (no `controls`) loads with the values the
+    /// writer used to hard-code.
+    #[test]
+    fn test_phy_07_old_project_files_get_the_previous_hard_coded_controls() {
+        let mut changed = valid_state();
+        changed.controls.iterations_text = "5".into();
+        let mut json = serde_json::to_value(&changed).unwrap();
+        json.as_object_mut().unwrap().remove("controls");
+        let state: WizardState = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            state.controls,
+            crate::wizard_state::SolverControls::default()
+        );
+        let d = crate::wizard_state::SolverControls::default();
+        assert_eq!(
+            (
+                d.iterations_text.as_str(),
+                d.residual_p_text.as_str(),
+                d.relaxation_p_text.as_str()
+            ),
+            ("1000", "1e-4", "0.3")
+        );
+    }
+
     #[test]
     fn test_write_decompose_par_dict_names_core_count() {
         let dir = unique_dir("decompose");

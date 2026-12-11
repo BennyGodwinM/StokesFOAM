@@ -595,6 +595,7 @@ pub(crate) mod tests {
                         final_layer_thickness: 0.4,
                         min_thickness: 0.2,
                     },
+                    feature_angle_deg: Some(45.0),
                     ..MeshSettings::default()
                 },
                 material_point: [0.25, 0.5, 0.0],
