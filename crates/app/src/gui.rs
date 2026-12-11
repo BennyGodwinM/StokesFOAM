@@ -53,6 +53,15 @@ const STOP_MENU_TEXT: &str = "Stop";
 const RUN_ACCELERATOR: (Option<Modifiers>, Code) = (None, Code::F5);
 const STOP_ACCELERATOR: (Option<Modifiers>, Code) = (Some(Modifiers::SHIFT), Code::F5);
 
+/// Issue #199: Edit > Undo (Ctrl+Z; Cmd+Z on macOS) and Edit > Redo (Ctrl+Y, the Windows
+/// standard). Ctrl+Shift+Z also redoes, but a menu item shows one accelerator, so only Ctrl+Y
+/// is displayed. They are plain items the app routes to the change history itself, not muda's
+/// predefined roles, which act on the focused control and never reach `do_undo`/`do_redo`.
+const UNDO_MENU_TEXT: &str = "Undo";
+const REDO_MENU_TEXT: &str = "Redo";
+const UNDO_ACCELERATOR: (Modifiers, Code) = (muda::accelerator::CMD_OR_CTRL, Code::KeyZ);
+const REDO_ACCELERATOR: (Modifiers, Code) = (Modifiers::CONTROL, Code::KeyY);
+
 /// TOR-01-pjmjYL8: File > Quit.
 const QUIT_MENU_TEXT: &str = "Quit";
 
@@ -72,6 +81,9 @@ struct NativeMenu {
     run_id: muda::MenuId,
     stop_id: muda::MenuId,
     quit_id: muda::MenuId,
+    /// Issue #199: Edit > Undo and Edit > Redo.
+    undo_id: muda::MenuId,
+    redo_id: muda::MenuId,
     /// Issue #53: View > Reset Layout.
     reset_layout_id: muda::MenuId,
 }
@@ -89,8 +101,8 @@ impl Drop for NativeMenu {
 }
 
 /// TOR-01-pjmjYL8 / TOR-01-i2wX5oD: a real native Windows menu bar with standard roles and
-/// accelerators — `egui` alone has no OS menu bar, hence `muda`. Predefined items like Undo are
-/// OS-handled and never need routing.
+/// accelerators — `egui` alone has no OS menu bar, hence `muda`. Predefined items like Cut and Copy are
+/// OS-handled and never need routing; Undo and Redo are routed (issue #199).
 fn build_native_menu() -> NativeMenu {
     // Unit tests build, inspect, and destroy native menus on parallel threads; the Win32 menu
     // calls behind `muda` are not safe to interleave, so tests serialize every one of them on
@@ -199,8 +211,24 @@ fn build_native_menu_unlocked() -> NativeMenu {
     let _ = file_menu.append(&quit_item);
 
     let edit_menu = Submenu::new("Edit", true);
-    let _ = edit_menu.append(&PredefinedMenuItem::undo(Some("Undo")));
-    let _ = edit_menu.append(&PredefinedMenuItem::redo(Some("Redo")));
+    let undo_item = MenuItem::new(
+        UNDO_MENU_TEXT,
+        true,
+        Some(Accelerator::new(
+            Some(UNDO_ACCELERATOR.0),
+            UNDO_ACCELERATOR.1,
+        )),
+    );
+    let redo_item = MenuItem::new(
+        REDO_MENU_TEXT,
+        true,
+        Some(Accelerator::new(
+            Some(REDO_ACCELERATOR.0),
+            REDO_ACCELERATOR.1,
+        )),
+    );
+    let _ = edit_menu.append(&undo_item);
+    let _ = edit_menu.append(&redo_item);
     let _ = edit_menu.append(&PredefinedMenuItem::separator());
     let _ = edit_menu.append(&PredefinedMenuItem::cut(Some("Cut")));
     let _ = edit_menu.append(&PredefinedMenuItem::copy(Some("Copy")));
@@ -248,6 +276,8 @@ fn build_native_menu_unlocked() -> NativeMenu {
         run_id: run_item.id().clone(),
         stop_id: stop_item.id().clone(),
         quit_id: quit_item.id().clone(),
+        undo_id: undo_item.id().clone(),
+        redo_id: redo_item.id().clone(),
         reset_layout_id: reset_layout_item.id().clone(),
     }
 }
@@ -263,6 +293,19 @@ fn open_project_shortcut_pressed(input: &egui::InputState) -> bool {
 /// read from egui's input like Ctrl+O.
 fn export_report_shortcut_pressed(input: &egui::InputState) -> bool {
     input.key_pressed(egui::Key::E) && input.modifiers.command && !input.modifiers.shift
+}
+
+/// Issue #199: Ctrl+Z undoes. Not with Shift (that is redo).
+fn undo_shortcut_pressed(input: &egui::InputState) -> bool {
+    input.key_pressed(egui::Key::Z) && input.modifiers.command && !input.modifiers.shift
+}
+
+/// Issue #199: Ctrl+Y and Ctrl+Shift+Z both redo.
+fn redo_shortcut_pressed(input: &egui::InputState) -> bool {
+    let command = input.modifiers.command;
+    command
+        && ((input.key_pressed(egui::Key::Y) && !input.modifiers.shift)
+            || (input.key_pressed(egui::Key::Z) && input.modifiers.shift))
 }
 
 /// Desktop conventions: F5 starts the solver (Run > Run), read from egui's input like Ctrl+O.
@@ -307,7 +350,7 @@ impl UndoDirection {
     fn shortcut(self) -> &'static str {
         match self {
             Self::Undo => "Ctrl+Z",
-            Self::Redo => "Ctrl+Shift+Z",
+            Self::Redo => "Ctrl+Y",
         }
     }
 }
@@ -2302,10 +2345,9 @@ impl StokesFoamApp {
 
         if !modal_open {
             let (undo, redo, open, export, run, stop) = ctx.input(|i| {
-                let z = i.key_pressed(egui::Key::Z) && i.modifiers.command;
                 (
-                    z && !i.modifiers.shift,
-                    z && i.modifiers.shift,
+                    undo_shortcut_pressed(i),
+                    redo_shortcut_pressed(i),
                     open_project_shortcut_pressed(i),
                     export_report_shortcut_pressed(i),
                     run_shortcut_pressed(i),
@@ -4104,6 +4146,10 @@ impl StokesFoamApp {
         } else if *id == self.native_menu.settings_id && !modal_open {
             // TOR-04-tELvvgt: File > Settings… opens Settings > OpenFOAM (S-07).
             self.openfoam.open_screen(None);
+        } else if *id == self.native_menu.undo_id && !modal_open {
+            self.do_undo();
+        } else if *id == self.native_menu.redo_id && !modal_open {
+            self.do_redo();
         } else if *id == self.native_menu.run_id && !modal_open {
             self.run_command();
         } else if *id == self.native_menu.stop_id && !modal_open {

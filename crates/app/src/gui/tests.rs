@@ -336,7 +336,8 @@ fn test_standard_menus_and_roles() {
         .into_iter()
         .filter_map(|(label, i)| i.as_predefined_menuitem().map(|_| label))
         .collect();
-    for role in ["Undo", "Redo", "Cut", "Copy", "Paste", "Select All"] {
+    // Undo and Redo are plain items the app routes to the change history (#199).
+    for role in ["Cut", "Copy", "Paste", "Select All"] {
         assert!(
             predefined_texts.iter().any(|t| t == role),
             "Edit menu's {role} must be a muda PredefinedMenuItem with its standard role, \
@@ -354,15 +355,22 @@ fn test_menu_items_display_accelerators() {
     let native = build_native_menu_unlocked();
     let menu = &native.menu;
     let edit = submenu_named(menu, "Edit").expect("Edit menu exists");
-    let has_undo_with_accelerator = submenu_entries(&edit).iter().any(|(label, item)| {
-        item.as_predefined_menuitem()
-            .map(|_| label.to_lowercase().contains("undo"))
-            .unwrap_or(false)
-    });
-    assert!(
-        has_undo_with_accelerator,
-        "Edit menu should carry an Undo role"
+    for (text, id) in [
+        (UNDO_MENU_TEXT, &native.undo_id),
+        (REDO_MENU_TEXT, &native.redo_id),
+    ] {
+        let present = submenu_entries(&edit).iter().any(|(label, item)| {
+            item.as_menuitem()
+                .is_some_and(|m| label.starts_with(text) && m.id() == id)
+        });
+        assert!(present, "Edit menu should carry a {text} item");
+    }
+    // Issue #199: Undo shows Ctrl+Z and Redo shows Ctrl+Y (Windows' standard).
+    assert_eq!(
+        UNDO_ACCELERATOR,
+        (muda::accelerator::CMD_OR_CTRL, Code::KeyZ)
     );
+    assert_eq!(REDO_ACCELERATOR, (Modifiers::CONTROL, Code::KeyY));
 }
 
 // ---- app-level egui harness ------------------------------------------------------------
@@ -1625,6 +1633,73 @@ fn test_accelerator_performs_undo_and_redo() {
         1,
         "Ctrl+Shift+Z should redo it"
     );
+}
+
+/// Presses `key` with `modifiers` as one real keyboard frame.
+fn press_keys(
+    ctx: &egui::Context,
+    app: &mut StokesFoamApp,
+    key_pressed: egui::Key,
+    modifiers: egui::Modifiers,
+) {
+    let size = WINDOW_SIZE.with(|s| s.get());
+    let mut input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+        events: vec![key(key_pressed, modifiers)],
+        modifiers,
+        ..Default::default()
+    };
+    eframe::App::raw_input_hook(app, ctx, &mut input);
+    let _ = ctx.run(input, |ctx| app.ui_frame(ctx, None));
+}
+
+/// Issue #199: Edit > Undo, Edit > Redo, Ctrl+Z, Ctrl+Y and Ctrl+Shift+Z each move the change
+/// history: the menu items act when clicked, and each shortcut acts as a key press.
+#[test]
+fn test_issue_199_undo_redo_menu_items_and_shortcuts_move_the_history() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    let named = |app: &StokesFoamApp| app.geometry.patches.patches.len();
+    app.with_undo_snapshot(|app| {
+        app.geometry.patches.name_patch(&[0], "inlet");
+    });
+    assert_eq!(named(&app), 1);
+
+    // Menu items.
+    let undo_id = app.native_menu.undo_id.clone();
+    let redo_id = app.native_menu.redo_id.clone();
+    app.handle_menu_event(&undo_id, false);
+    assert_eq!(named(&app), 0, "Edit > Undo undoes");
+    app.handle_menu_event(&redo_id, false);
+    assert_eq!(named(&app), 1, "Edit > Redo redoes");
+    // A menu click while a modal is open does nothing.
+    app.handle_menu_event(&undo_id, true);
+    assert_eq!(named(&app), 1);
+
+    // Shortcuts.
+    let command = egui::Modifiers::COMMAND;
+    press_keys(&ctx, &mut app, egui::Key::Z, command);
+    assert_eq!(named(&app), 0, "Ctrl+Z undoes");
+    press_keys(&ctx, &mut app, egui::Key::Y, command);
+    assert_eq!(named(&app), 1, "Ctrl+Y redoes");
+    press_keys(&ctx, &mut app, egui::Key::Z, command);
+    assert_eq!(named(&app), 0);
+    press_keys(
+        &ctx,
+        &mut app,
+        egui::Key::Z,
+        command | egui::Modifiers::SHIFT,
+    );
+    assert_eq!(named(&app), 1, "Ctrl+Shift+Z redoes");
+    // Ctrl+Shift+Y is not a shortcut.
+    press_keys(&ctx, &mut app, egui::Key::Z, command);
+    press_keys(
+        &ctx,
+        &mut app,
+        egui::Key::Y,
+        command | egui::Modifiers::SHIFT,
+    );
+    assert_eq!(named(&app), 0, "Ctrl+Shift+Y does nothing");
 }
 
 /// TOR-08-DCa18VD (app level): 100 scripted edits through the app's own edit detection, then
