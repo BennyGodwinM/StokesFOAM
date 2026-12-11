@@ -1,0 +1,73 @@
+# Geometry Workspace (S-01) fields. Schema: crates/app/src/help/catalog.rs.
+
+[[topic]]
+id = "geometry.units"
+title = "Project length unit"
+summary = "The unit the STL coordinates are read in (mm, m or in). STL files carry no unit, so this is the only record of it."
+unit = "mm, m or in"
+typical = "The unit the CAD export used: often mm."
+effect = "Every length StokesFOAM writes to OpenFOAM is converted from this unit to metres, so forces, coefficients and y+ are in SI."
+risk = "A wrong unit scales the body by 1000 (mm read as m) or 25.4: the Reynolds number, forces and y+ are then all wrong while the case still runs."
+guide = "04-interface-tour#units"
+
+[[topic]]
+id = "geometry.patches"
+title = "Named patches"
+summary = "Groups of surface faces given a name. Each named patch becomes a boundary patch in the mesh and gets a role (inlet, outlet, wall, freestream) in Case Setup."
+unit = "—"
+typical = "One patch per part whose forces you want separately (wing, flap) or whose boundary condition differs."
+effect = "snappyHexMesh writes each named patch as its own wall patch; forces can be integrated per patch."
+risk = "Faces left unnamed become one patch called 'geometry'; a name that is not a valid OpenFOAM word is refused."
+how_to_choose = "Names: a letter or underscore first, then letters, digits and underscores (an OpenFOAM word)."
+dictionary = "constant/polyMesh/boundary"
+guide = "20-s01-geometry#naming-patches"
+
+[[topic]]
+id = "geometry.domain_upstream"
+title = "Upstream distance (chords)"
+summary = "How far the flow domain extends ahead of the body and to each side, in chords (the body's x-extent)."
+unit = "chords (multiples of the body's x-extent)"
+typical = "5–20 chords for external aerodynamics; default 10."
+effect = "Sets the background block: x from body − upstream, y and z ± upstream around the body."
+risk = "Too small: the far-field boundary distorts the flow around the body (blockage), forces are biased. Too large: more background cells for little gain."
+values = [["Quick look", "5"], ["Default", "10"], ["Lift-generating body, report value", "15–20"]]
+theory = '''
+domain x: [x_min − U·c,  x_max + D·c]   y, z: [min − U·c,  max + U·c]
+c = body x-extent,  U = upstream chords,  D = downstream chords
+'''
+dictionary = "blockMeshDict › vertices"
+guide = "20-s01-geometry#the-domain"
+
+[[topic]]
+id = "geometry.domain_downstream"
+title = "Downstream distance (chords)"
+summary = "How far the domain extends behind the body, in chords, so the wake leaves through the outlet."
+unit = "chords"
+typical = "10–30 chords; default 20."
+effect = "Moves the outlet away from the wake."
+risk = "Too short: the wake reaches the outlet, reverse flow appears there and convergence stalls."
+values = [["Quick look", "10"], ["Default", "20"], ["Bluff body, long wake", "25–30"]]
+dictionary = "blockMeshDict › vertices"
+guide = "20-s01-geometry#the-domain"
+
+[[topic]]
+id = "geometry.refinement_box"
+title = "Refinement box"
+summary = "A box region meshed finer than the background, for the near wake and the flow around the body."
+unit = "project length unit"
+typical = "Added as the body + 0.5 chord upstream and to each side, + 1.5 chords downstream, at level 2 (Mesh Workspace)."
+effect = "Every cell inside the box is refined to the box's level: cell size Δ_0 / 2^level."
+risk = "A box that misses the wake leaves it coarse and smears the drag; a high level in a big box multiplies the cell count by 8 per level."
+dictionary = "snappyHexMeshDict › castellatedMeshControls.refinementRegions (mode inside)"
+guide = "20-s01-geometry#refinement-boxes"
+
+[[topic]]
+id = "geometry.material_point"
+title = "Material point"
+summary = "A point in the fluid, outside the body and inside the domain. snappyHexMesh keeps the mesh region that contains it."
+unit = "project length unit"
+typical = "A point a fraction of a chord upstream of the body, away from every surface."
+effect = "Selects which side of the surface is meshed: the fluid around the body, not the inside of the body."
+risk = "A point inside the body meshes the body's interior; a point on a surface or outside the domain is refused before meshing."
+dictionary = "snappyHexMeshDict › castellatedMeshControls.locationInMesh"
+guide = "20-s01-geometry#the-material-point"
