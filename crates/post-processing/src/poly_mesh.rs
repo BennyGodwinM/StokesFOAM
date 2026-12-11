@@ -484,7 +484,9 @@ fn validate_mesh_consistency(
         return Err(PostProcessingError::Incomplete);
     }
     for face in faces {
-        if face.iter().any(|&idx| idx >= points.len()) {
+        // A face needs at least 3 points: an empty one (accepted by the binary reader when two
+        // offsets are equal) would divide by zero in `compute_cell_centers` and spread NaN.
+        if face.len() < 3 || face.iter().any(|&idx| idx >= points.len()) {
             return Err(PostProcessingError::Incomplete);
         }
     }
@@ -836,6 +838,17 @@ FoamFile
             validate_mesh_consistency(&points, &faces, &owner, &neighbour),
             Err(PostProcessingError::Incomplete)
         );
+    }
+
+    #[test]
+    fn test_validate_mesh_consistency_rejects_a_face_with_fewer_than_three_points() {
+        let points = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        for face in [vec![], vec![0, 1]] {
+            assert_eq!(
+                validate_mesh_consistency(&points, &[face], &[0], &[]),
+                Err(PostProcessingError::Incomplete)
+            );
+        }
     }
 
     #[test]
