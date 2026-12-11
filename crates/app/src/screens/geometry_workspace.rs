@@ -1959,29 +1959,29 @@ endfacet
 facet normal -1 0 0
 outer loop
 vertex 0 0 0
-vertex 0 1 1
 vertex 0 1 0
+vertex 0 1 1
 endloop
 endfacet
 facet normal -1 0 0
 outer loop
 vertex 0 0 0
-vertex 0 0 1
 vertex 0 1 1
+vertex 0 0 1
 endloop
 endfacet
 facet normal 1 0 0
 outer loop
 vertex 1 0 0
+vertex 1 1 1
 vertex 1 1 0
-vertex 1 1 1
 endloop
 endfacet
 facet normal 1 0 0
 outer loop
 vertex 1 0 0
-vertex 1 1 1
 vertex 1 0 1
+vertex 1 1 1
 endloop
 endfacet
 endsolid cube
@@ -2092,8 +2092,10 @@ endsolid cube
         let _ = std::fs::remove_file(&path);
     }
 
-    /// TOR-01-aTvQGp0 / TOR-01-Qok6h54: the real import-then-repair path finds the known hole
-    /// and closes it with a small volume change.
+    /// TOR-01-aTvQGp0 / TOR-01-Qok6h54: the real import-then-repair path finds the known hole,
+    /// closes it, and reports the volume change. The cube is missing one of its 12 triangles, so
+    /// the open surface encloses less than the closed one; after repair it must enclose the unit
+    /// cube exactly, and the reported change must be the real, finite difference.
     #[test]
     fn test_repair_after_real_import_closes_hole() {
         let path = write_temp_stl(ASCII_CUBE_WITH_HOLE, "stl");
@@ -2108,7 +2110,15 @@ endsolid cube
         assert_eq!(report.loops_fixed, 1);
         assert_eq!(report.remaining_open_loops, 0);
         assert_eq!(screen.watertight_loop_count, 0);
-        assert!(report.volume_change_percent() < 1.0);
+        assert!(
+            (report.volume_after - 1.0).abs() < 1e-9,
+            "the repaired cube should enclose 1.0, got {}",
+            report.volume_after
+        );
+        let change = report.volume_change_percent();
+        let expected =
+            ((report.volume_after - report.volume_before) / report.volume_before).abs() * 100.0;
+        assert!(change.is_finite() && (change - expected).abs() < 1e-9);
 
         let _ = std::fs::remove_file(&path);
     }

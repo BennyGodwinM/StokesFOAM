@@ -96,23 +96,20 @@ pub fn decode_mesh(bytes: &[u8]) -> io::Result<TriangleMesh> {
         return Err(bad("a stored geometry file has the wrong size"));
     }
     let floats = |range: &[u8]| -> Vec<f32> {
-        range
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect()
+        let (chunks, _) = range.as_chunks::<4>();
+        chunks.iter().map(|c| f32::from_le_bytes(*c)).collect()
     };
     let vertex_bytes = &bytes[24..24 + n_vertices * 12];
     let triangle_bytes = &bytes[24 + n_vertices * 12..];
     let coords = floats(vertex_bytes);
-    let vertices = coords.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
+    let vertices = coords.as_chunks::<3>().0.to_vec();
     let indices: Vec<u32> = triangle_bytes
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
         .collect();
-    let triangles = indices
-        .chunks_exact(3)
-        .map(|c| [c[0], c[1], c[2]])
-        .collect();
+    let triangles = indices.as_chunks::<3>().0.to_vec();
     Ok(TriangleMesh {
         vertices,
         triangles,
@@ -680,7 +677,7 @@ impl Snapshotter {
                 log.is_live(later)
                     && log
                         .entry(later)
-                        .is_some_and(|e| e.touches.iter().any(|t| *t == op.path))
+                        .is_some_and(|e| e.touches.contains(&op.path))
             });
             if !overridden {
                 set_path(&mut inputs, &op.path, op.old.clone())?;
