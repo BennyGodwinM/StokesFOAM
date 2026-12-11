@@ -108,6 +108,11 @@ pub struct RunMonitoring {
     /// one; the same project core count the Mesh Workspace uses (TOR-02-beIdTso; `gui.rs`
     /// keeps the two in step).
     pub cores: CoreCountField,
+    /// RUN-05: how a parallel run splits the mesh. Kept in the case's own
+    /// `system/decomposeParDict`, read back when the case changes (`load_decomposition_for`).
+    pub decomposition: case_writer::dict_writer::DecompositionMethod,
+    /// The case `decomposition` was last read from.
+    decomposition_case: Option<PathBuf>,
     /// TOR-04-vLvHbD1: the monitored-quantity convergence criterion the user has configured, if
     /// any — applied to the session on `begin_run`.
     pub convergence_criterion: Option<ConvergenceCriterion>,
@@ -171,6 +176,8 @@ impl Default for RunMonitoring {
             history_path: std::env::temp_dir().join("stokesfoam.runs.json"),
             deleted_ids: HashSet::new(),
             cores: CoreCountField::detect(),
+            decomposition: Default::default(),
+            decomposition_case: None,
             convergence_criterion: None,
             convergence_quantity: MonitoredQuantity::Cd,
             convergence_tolerance_percent: "0.1".to_string(),
@@ -344,6 +351,17 @@ impl RunMonitoring {
             self.state = ScreenState::Error;
             return;
         }
+        // RUN-05: the chosen method goes into the case; the session's decomposePar keeps it.
+        if num_cores > 1 {
+            if let Err(e) = case_writer::dict_writer::write_decompose_par_dict_with(
+                case_dir,
+                num_cores,
+                self.decomposition,
+            ) {
+                tracing::warn!("could not write the decomposition method: {e}");
+            }
+        }
+        self.decomposition_case = Some(case_dir.to_path_buf());
         // REL-11: the solver is detached, so it carries on if the app stops.
         match RunSession::start_with(installation, case_dir, make_backend(), num_cores, true) {
             Ok(mut session) => {
@@ -850,6 +868,34 @@ impl RunMonitoring {
         }
     }
 
+    /// RUN-05: when the project's case is a different folder from last time, shows the method
+    /// that case's `decomposeParDict` names (Scotch when it has none).
+    pub fn load_decomposition_for(&mut self, case_dir: &std::path::Path) {
+        if self.decomposition_case.as_deref() == Some(case_dir) {
+            return;
+        }
+        self.decomposition =
+            case_writer::dict_writer::read_decomposition_method(case_dir).unwrap_or_default();
+        self.decomposition_case = Some(case_dir.to_path_buf());
+    }
+
+    /// RUN-05: writes a changed method into the case at once, so it is kept with the project.
+    fn save_decomposition(&self) {
+        let (Some(case_dir), Some(cores)) = (&self.decomposition_case, self.cores.value) else {
+            return;
+        };
+        if !case_dir.join("system").is_dir() {
+            return;
+        }
+        if let Err(e) = case_writer::dict_writer::write_decompose_par_dict_with(
+            case_dir,
+            cores,
+            self.decomposition,
+        ) {
+            tracing::warn!("could not save the decomposition method: {e}");
+        }
+    }
+
     /// TOR-04-RGQuJRC / TOR-04-vLvHbD1: the run settings panel — the core-count field
     /// (defaulting to physical cores minus one) and the monitored-quantity convergence-criterion
     /// editor (quantity, tolerance, window). UX Baseline "Forms": every field is labelled
@@ -859,6 +905,33 @@ impl RunMonitoring {
         let mut action = RunSettingsAction::default();
         ui.label("Run settings");
         self.cores.ui(ui, "Core count", run_core_count_field_id());
+        // RUN-05: the decomposition method, used whenever the run has more than one core.
+        let parallel = self.cores.value.is_some_and(|n| n > 1);
+        let before = self.decomposition;
+        ui.add_enabled_ui(parallel, |ui| {
+            ui.horizontal(|ui| {
+                let label = ui.label("Decomposition method");
+                egui::ComboBox::from_id_source("decomposition_method")
+                    .selected_text(self.decomposition.label())
+                    .show_ui(ui, |ui| {
+                        for method in case_writer::dict_writer::DecompositionMethod::ALL {
+                            crate::widgets::selectable::selectable_value(
+                                ui,
+                                &mut self.decomposition,
+                                method,
+                                method.label(),
+                            );
+                        }
+                    })
+                    .response
+                    .labelled_by(label.id);
+            });
+        })
+        .response
+        .on_disabled_hover_text("Used when the core count is more than 1.");
+        if self.decomposition != before {
+            self.save_decomposition();
+        }
 
         ui.checkbox(&mut self.convergence_enabled, "Stop on monitored quantity");
         if self.convergence_enabled {
@@ -2245,6 +2318,39 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
         }
         assert!(dir.join("1000").exists());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// RUN-05: the chosen decomposition method is what the parallel run's decomposeParDict
+    /// names, and a later screen reading the same case shows it again.
+    #[test]
+    fn test_run_05_parallel_run_uses_the_chosen_decomposition_method() {
+        use case_writer::dict_writer::DecompositionMethod;
+        let mut screen = RunMonitoring {
+            cores: CoreCountField::fixed(4),
+            decomposition: DecompositionMethod::Hierarchical,
+            ..RunMonitoring::default()
+        };
+        let dir = unique_dir("decomposition-method");
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend = StubBackend::new()
+            .with_exit_code(0)
+            .with_simulated_decomposition(4, "1000");
+        screen.begin_run(
+            &dir,
+            dir.join("test.runs.json"),
+            "2026-11-17T09:14:00Z".to_string(),
+            &test_install(),
+            || Box::new(backend),
+        );
+        let text = std::fs::read_to_string(dir.join("system/decomposeParDict")).unwrap();
+        assert!(text.contains("numberOfSubdomains 4;"), "{text}");
+        assert!(text.contains("method          hierarchical;"), "{text}");
+        assert!(text.contains("(2 2 1)"), "{text}");
+
+        let mut reopened = RunMonitoring::default();
+        reopened.load_decomposition_for(&dir);
+        assert_eq!(reopened.decomposition, DecompositionMethod::Hierarchical);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -3985,6 +3985,8 @@ impl StokesFoamApp {
     /// TOR-02-beIdTso / TOR-04-RGQuJRC: one project core count — whichever screen's field the
     /// user changed this frame becomes the value both show.
     fn sync_project_core_count(&mut self) {
+        let case_dir = self.mesh.case_dir.clone();
+        self.run_monitoring.load_decomposition_for(&case_dir);
         if self.mesh.cores != self.project_cores {
             self.project_cores = self.mesh.cores.clone();
             self.run_monitoring.cores = self.mesh.cores.clone();
