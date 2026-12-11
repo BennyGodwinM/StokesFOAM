@@ -75,6 +75,13 @@ pub fn default_surface_levels(
     patches: &PatchSet,
     base: f64,
 ) -> Vec<PatchLevels> {
+    levels_from_targets(&region_targets(mesh, patches), base)
+}
+
+/// Each surface region's target surface cell size (its smallest extent ÷
+/// `CELLS_ACROSS_SMALLEST_EXTENT`), in the order `default_surface_levels` lists them. This is
+/// the only part of the levels that reads the triangles; the base cell size only picks a level.
+fn region_targets(mesh: &TriangleMesh, patches: &PatchSet) -> Vec<(String, f64)> {
     let (owner, used) = face_owners(mesh, patches);
     let mut regions: Vec<(String, Vec<usize>)> =
         used.iter().map(|n| (n.to_string(), Vec::new())).collect();
@@ -97,15 +104,55 @@ pub fn default_surface_levels(
         .into_iter()
         .map(|(patch, faces)| {
             let target = smallest_extent(mesh, &faces) / CELLS_ACROSS_SMALLEST_EXTENT;
-            let max = level_for_target(base, target);
+            (patch, target)
+        })
+        .collect()
+}
+
+fn levels_from_targets(targets: &[(String, f64)], base: f64) -> Vec<PatchLevels> {
+    targets
+        .iter()
+        .map(|(patch, target)| {
+            let max = level_for_target(base, *target);
             PatchLevels {
-                patch,
+                patch: patch.clone(),
                 min: max,
                 max,
                 derived: true,
             }
         })
         .collect()
+}
+
+/// The geometry-derived inputs of the defaults, read from the triangles once: the default base
+/// cell size and each surface region's target cell size. A screen that asks for the defaults
+/// every frame (the Mesh Workspace's preset chips) keeps one of these per surface revision
+/// instead of reading a large surface again; the answers are exactly those of
+/// `default_base_cell_size` and `default_surface_levels`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GeometryDefaults {
+    base_cell_size: f64,
+    region_targets: Vec<(String, f64)>,
+}
+
+impl GeometryDefaults {
+    /// Reads `mesh` and `patches` (two passes over the triangles).
+    pub fn of(mesh: &TriangleMesh, patches: &PatchSet) -> Self {
+        Self {
+            base_cell_size: default_base_cell_size(mesh),
+            region_targets: region_targets(mesh, patches),
+        }
+    }
+
+    /// `default_base_cell_size` of the surface this was read from.
+    pub fn base_cell_size(&self) -> f64 {
+        self.base_cell_size
+    }
+
+    /// `default_surface_levels` of the surface this was read from, for `base`.
+    pub fn surface_levels(&self, base: f64) -> Vec<PatchLevels> {
+        levels_from_targets(&self.region_targets, base)
+    }
 }
 
 /// The full derived resolution for `mesh` — every value marked as a geometry-derived default.
@@ -207,5 +254,22 @@ mod tests {
         let levels = default_surface_levels(&mesh, &patches, 500.0);
         let names: Vec<&str> = levels.iter().map(|l| l.patch.as_str()).collect();
         assert_eq!(names, ["wing", UNNAMED_REGION]);
+    }
+
+    /// The cached inputs give exactly the uncached defaults, for any base.
+    #[test]
+    fn test_geometry_defaults_match_the_direct_computation() {
+        let (mesh, mut patches) = wing_box();
+        for faces in [(0..12).collect::<Vec<_>>(), vec![0, 1, 7]] {
+            patches.patches[0].face_indices = faces;
+            let cached = GeometryDefaults::of(&mesh, &patches);
+            assert_eq!(cached.base_cell_size(), default_base_cell_size(&mesh));
+            for base in [500.0, 250.0, 37.5, 1e-6, 1e9] {
+                assert_eq!(
+                    cached.surface_levels(base),
+                    default_surface_levels(&mesh, &patches, base)
+                );
+            }
+        }
     }
 }

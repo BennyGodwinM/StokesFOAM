@@ -336,4 +336,43 @@ mod tests {
         let err = topology(1, 2).validate().unwrap_err();
         assert!(err.contains("has 2 entries for 1 face"), "{err}");
     }
+
+    /// Wall clock: reading a 400 000-cell mesh back (`PolyTopology::load`, what the run's
+    /// thread does before a highlight) and highlighting every seventh cell. Release build:
+    /// `cargo test --release -p meshing --lib bench_ -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_load_and_highlight_a_large_mesh() {
+        let n = 400_000;
+        let dir = write_case("bench", &fixtures::block_row_polymesh_files(n));
+        let median = |mut v: Vec<f64>| {
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            v[v.len() / 2]
+        };
+        let mut load = Vec::new();
+        let mut topology = None;
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            topology = Some(PolyTopology::load(&dir).unwrap());
+            load.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+        let topology = topology.unwrap();
+        let cells: Vec<usize> = (0..n).step_by(7).collect();
+        let mut highlight = Vec::new();
+        let mut faces = 0;
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            faces = topology.highlight_cells(&cells).faces.len();
+            highlight.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+        println!(
+            "{n} cells, {} faces: load {:.1} ms, highlight {} cells ({faces} faces) {:.1} ms \
+             (medians of 5)",
+            topology.owner.len(),
+            median(load),
+            cells.len(),
+            median(highlight)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

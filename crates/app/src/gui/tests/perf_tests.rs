@@ -152,6 +152,44 @@ fn test_mesh_viewport_is_synced_only_on_change() {
     );
 }
 
+/// S-02 preset row: the chips are compared with the screen every frame, but the surface their
+/// defaults come from is read once per surface revision and patch set — not per chip per frame.
+#[test]
+fn test_preset_row_reads_the_surface_once_per_revision() {
+    let mut app = big_project_app(10);
+    app.active_tab = 1;
+    app.mesh.state = MeshScreenState::Populated;
+    let ctx = egui::Context::default();
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    let reads = app.mesh.preset_defaults_reads;
+    assert!(reads >= 1, "the preset row was drawn and read the surface");
+    for _ in 0..5 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    assert_eq!(
+        app.mesh.preset_defaults_reads, reads,
+        "idle frames read nothing"
+    );
+
+    // A renamed region (same surface revision) and a new surface are each read once.
+    let faces: Vec<u32> = (0..10).collect();
+    app.geometry.patches.name_patch(&faces, "slat");
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    assert_eq!(app.mesh.preset_defaults_reads, reads + 1);
+    app.with_undo_snapshot(|app| {
+        app.geometry
+            .set_shared_mesh(Some(std::sync::Arc::new(big_mesh(12))));
+    });
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    assert_eq!(app.mesh.preset_defaults_reads, reads + 2);
+}
+
 /// Item 3: clicking Mesh returns before the case is written — the run shows as started on
 /// the click's own frame — and the run's thread then writes the case and reports it. (The
 /// "Checking the geometry…" text itself is asserted in the Mesh Workspace's own tests.)
@@ -361,4 +399,76 @@ fn bench_autosave_tick_on_a_large_project() {
         })
         .collect();
     println!("autosave state capture: {:.2} ms", median_ms(samples));
+}
+
+/// Wall clock: one settled edit on a project whose change history already holds `entries`
+/// lines — the history append (and its snapshot numbering) and the project save hand-over the
+/// UI thread does for it (`detect_edit` → `append_pending_state_history`).
+#[test]
+#[ignore]
+fn bench_history_append_on_a_long_history() {
+    let dir = unique_dir("perf-history");
+    let name = "Long History";
+    let mut app = test_app();
+    open_test_project(&mut app, &dir, name);
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 21.0);
+    app.writer.flush();
+    let log = change_history::history_path(&dir, name);
+    let line = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .last()
+        .unwrap()
+        .to_string();
+    let entries = 20_000;
+    let mut text = String::with_capacity((line.len() + 1) * entries);
+    for _ in 0..entries {
+        text.push_str(&line);
+        text.push('\n');
+    }
+    std::fs::write(&log, text).unwrap();
+    let samples: Vec<f64> = (0..20)
+        .map(|k| {
+            let t = Instant::now();
+            app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 30.0 + k as f64);
+            t.elapsed().as_secs_f64() * 1e3
+        })
+        .collect();
+    app.writer.flush();
+    let lines = std::fs::read_to_string(&log).unwrap().lines().count();
+    println!(
+        "history of {entries} entries ({} kB): one edit's history append and save hand-over on \
+         the UI thread {:.2} ms (median of 20; {lines} lines after)",
+        std::fs::metadata(&log).unwrap().len() / 1024,
+        median_ms(samples)
+    );
+    drop(app);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Wall clock: undo and redo of an edit on a project with a 1 M triangle surface — the restore
+/// puts the snapshot's surface back on screen (`GeometryWorkspace::set_shared_mesh`).
+#[test]
+#[ignore]
+fn bench_undo_redo_on_a_large_surface() {
+    let mut app = big_project_app(708);
+    app.with_undo_snapshot(|app| app.geometry.domain.downstream_chords = 30.0);
+    let mut undo = Vec::new();
+    let mut redo = Vec::new();
+    for _ in 0..10 {
+        let t = Instant::now();
+        app.do_undo();
+        undo.push(t.elapsed().as_secs_f64() * 1e3);
+        assert_eq!(app.geometry.domain.downstream_chords, 20.0);
+        let t = Instant::now();
+        app.do_redo();
+        redo.push(t.elapsed().as_secs_f64() * 1e3);
+        assert_eq!(app.geometry.domain.downstream_chords, 30.0);
+    }
+    println!(
+        "triangles {}: undo {:.2} ms, redo {:.2} ms (medians of 10)",
+        app.geometry.imported_mesh.as_ref().unwrap().triangles.len(),
+        median_ms(undo),
+        median_ms(redo)
+    );
 }
