@@ -1818,6 +1818,12 @@ impl RunSession {
 
     /// The case directory this run solves.
     /// PRJ-05: the solver command this run starts, e.g. `foamRun -solver incompressibleFluid`.
+    /// RUN-17: the solver's full log in the case folder (`log.<solver>`, written by a detached
+    /// solve — the GUI's — and read back by the in-app log view).
+    pub fn solver_log_file(&self) -> PathBuf {
+        self.case_dir.join(format!("log.{}", self.solver.program))
+    }
+
     pub fn solver_label(&self) -> String {
         std::iter::once(self.solver.program.to_string())
             .chain(self.solver.args.iter().cloned())

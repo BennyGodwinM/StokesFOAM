@@ -188,6 +188,8 @@ pub struct RunMonitoring {
     pending_restart: Option<(RestartPoint, bool)>,
     /// RUN-09 + UX Baseline "Destructive actions": the "Clear later results?" confirmation.
     pub restart_confirm: bool,
+    /// RUN-17: the in-app view of the run's `log.<solver>` file.
+    pub log_view: crate::screens::log_view::LogView,
     restart_confirm_needs_initial_focus: bool,
     restart_focus: crate::widgets::modal::ModalFocus,
 }
@@ -237,6 +239,7 @@ impl Default for RunMonitoring {
             restart_times: Vec::new(),
             pending_restart: None,
             restart_confirm: false,
+            log_view: Default::default(),
             restart_confirm_needs_initial_focus: true,
             restart_focus: crate::widgets::modal::ModalFocus::default(),
         }
@@ -1334,6 +1337,18 @@ impl RunMonitoring {
                     plot_ui.line(egui_plot::Line::new(points).name(label));
                 }
             });
+
+        // RUN-17: the solver log as written in the case folder, with search and filter.
+        ui.separator();
+        ui.label("Solver log");
+        let log_file = self.session.as_ref().map(|s| s.solver_log_file());
+        self.log_view.set_path(log_file);
+        self.log_view.refresh_if_due(false);
+        if self.is_running() {
+            ui.ctx()
+                .request_repaint_after(crate::screens::log_view::LOG_REFRESH_INTERVAL);
+        }
+        self.log_view.ui(ui);
 
         action
     }
@@ -2456,6 +2471,60 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
             ),
             "{log}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// RUN-17: Run & Monitor shows the run's own `log.<solver>` from the case folder, and a
+    /// search filters it to the matching lines.
+    #[test]
+    fn test_run_17_run_screen_shows_the_case_log_with_search() {
+        let mut screen = RunMonitoring {
+            cores: CoreCountField::fixed(1),
+            ..RunMonitoring::default()
+        };
+        let dir = unique_dir("run17");
+        std::fs::create_dir_all(dir.join("system")).unwrap();
+        std::fs::write(dir.join("system/controlDict"), "startFrom latestTime;\n").unwrap();
+        let backend = StubBackend::new()
+            .with_output_per_poll(vec![
+                lines(&residual_lines(1, 0.1)),
+                lines(&residual_lines(2, 0.05)),
+            ])
+            .with_keeps_running();
+        screen.begin_run(
+            &dir,
+            dir.join("test.runs.json"),
+            "2026-12-11T09:00:00Z".to_string(),
+            &test_install(),
+            || Box::new(backend),
+        );
+        for _ in 0..3 {
+            screen.poll();
+        }
+        assert_eq!(screen.state, ScreenState::Populated);
+        std::fs::write(
+            dir.join("log.simpleFoam"),
+            "Time = 1\nGAMG:  Solving for p, Final residual = 0.1\nTime = 2\n",
+        )
+        .unwrap();
+        let ctx = egui::Context::default();
+        let mut shown = String::new();
+        for query in ["", "solving"] {
+            screen.log_view.query = query.into();
+            screen.log_view.only_matching = true;
+            screen.log_view.refresh_if_due(true);
+            let output = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    screen.render_populated_state(ui);
+                });
+            });
+            shown = format!("{:?}", output.shapes);
+        }
+        assert!(shown.contains("log.simpleFoam — 3 lines"), "{shown}");
+        assert!(shown.contains("1 matching lines"));
+        assert!(shown.contains("Solving for p"));
+        assert!(!shown.contains("Time = 2"), "filtered out");
+        screen.stop();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
