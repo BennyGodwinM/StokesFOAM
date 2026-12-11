@@ -24,6 +24,8 @@ The tab loads results in these cases only.
 | There is no run record for this case, but the case folder holds result times (a run made outside StokesFOAM) | The case loads. The run line says `Run outside StokesFOAM (not in this project's Run History) · final time <t>`. |
 | Otherwise | The Empty state. |
 
+: When results load. {#tbl:24-1-when-results-load}
+
 ::: note
 A run that ends `Finished (not converged)` is not shown here, even though its fields exist on disk. Use the monitored-quantity rule or more iterations to reach `Converged` (Chapter 23). This restriction was read from the program.
 :::
@@ -50,9 +52,15 @@ The reader errors in "Messages" name the file and the fix.
 | **Error** | A banner with the problem, the next action and **Retry**. |
 | **Populated** | The controls and views described below. |
 
+: Screen states. {#tbl:24-2-states}
+
 ![The Empty state.](img/screens/s05-post-empty-dark.png){#fig:s05-empty width=90%}
 
+*Source: StokesFOAM 0.1.0, dark theme. Values shown depend on the project and the OpenFOAM installation used.*
+
 ![The Populated state with a cut plane and a picked point.](img/screens/s05-post-populated-dark.png){#fig:s05-populated width=90%}
+
+*Source: StokesFOAM 0.1.0, dark theme. Values shown depend on the project and the OpenFOAM installation used.*
 
 ## Anatomy of the Populated state
 
@@ -92,6 +100,8 @@ The list **Field** selects one derived field. The value at the picked point appe
 | **Wall shear stress** | m²/s² (kinematic) | Shear at the wall patches. |
 | **y+** | none | Dimensionless wall distance of the first cell. |
 
+: Derived fields. {#tbl:24-3-derived-fields}
+
 The pressure and stress fields are kinematic, as `simpleFoam` solves them: divide by nothing, and multiply by the density (for example 1.225 kg/m³, 0.0765 lb/ft³) to get pascals.
 
 ::: note
@@ -114,6 +124,8 @@ Below it, **Along the case axes** shows, for each patch and the total, the drag 
 | `No wall patches in this case: the Force Breakdown lists forces on wall patches only. Assign the Wall role to a patch in Case Setup, re-write and re-run the case, then click Reload Results.` | No patch has the Wall role. | Assign Wall, re-solve and re-run. |
 | A message in the error colour with **Reload Results** | The force output could not be read yet. | Click **Reload Results**. |
 
+: Force Breakdown messages. {#tbl:24-4-force-breakdown}
+
 ## Report
 
 **Export Report…** (Ctrl+E from any tab) opens a Windows Save dialog with the suggested name `<project>-report.txt`. It writes a plain-text file with the case line, the solver, the cell count, the run line, the final time, the cut plane, the field summary, the point readout and, when attached, the credibility record (Chapter 25).
@@ -127,6 +139,73 @@ The **Report Preview** shows the first lines exactly as written. It also shows `
 | `Could not export the report: the solver is unknown (<problem>).` / `Add an application entry to the case's system/controlDict, then click Export Report… again.` | The solver name cannot be read from `controlDict`. | Fix `controlDict`. |
 | `Could not write the report (<error>).` / `Choose a folder you can write to, then click Export Report… again.` | The folder is not writable. | Choose another. |
 | `Nothing to export yet: Post-Processing has no converged run open.` | Ctrl+E with nothing loaded. | Load a converged run. |
+
+: Report export messages. {#tbl:24-5-report}
+
+## The field summary
+
+Under the viewport, `Fields at time <t> (final time directory)` lists one line per field in the final time directory. Each line gives the minimum, the maximum and the unweighted mean over all cells, with the unit of the field. Vector fields are summarised by magnitude. The form is:
+
+`p: min 100.25 · max 101.35 · mean 100.8 Pa`
+
+The mean is a plain average over cells, not a volume-weighted average. A coarse refinement region therefore pulls it toward the fine cells. Use the summary as a sanity check, not as a result.
+
+| Check | What to look for |
+|---|---|
+| `U` maximum | Not far above the inlet speed times about 1.5 for external flow around a bluff body. A value many times the inlet speed points to a bad cell. |
+| `p` range | Matches the dynamic pressure scale, $\tfrac{1}{2}U_\infty^2$ in kinematic units. |
+| `nut` maximum | Not many orders above the molecular viscosity unless the flow is turbulent by design. |
+
+: Quick checks on the field summary. {#tbl:s05-summary-checks}
+
+*Source: engineering rules of thumb, not StokesFOAM limits. $U_\infty$ is the inlet speed in m/s (1 m/s = 2.24 mph).*
+
+## Loading, cancel and reload
+
+Entering the tab starts a load on a background thread, so the window stays responsive. The Loading state shows `Loading fields…`, a spinner and the elapsed time. After 10 seconds **Cancel** appears. Cancel stops the load and shows the Error state with a banner that says the load was cancelled and a **Retry** button. The case is not changed.
+
+1. Click **Cancel** if a load runs longer than you expect.
+2. Check the case folder size and the disk. Large fields on a slow disk load slowly.
+3. Click **Reload Results** (or **Retry** after an error) to start again.
+
+**Expected result.** The Populated state returns when the load finishes, or the Error banner names the file that failed.
+
+::: note
+**Reload Results** is the right action after you re-run the solver on the same project. The tab does not watch the folder for changes.
+:::
+
+## Keyboard operation
+
+All controls are reachable with Tab and Shift+Tab, and Space or Enter presses a button. Clicking a point in the viewport needs a pointer. **Pick at Plane Centre** is the keyboard alternative: it reads the field at the centre of the cut plane. Ctrl+E exports the report from any tab (Chapter 28).
+
+## Worked example: checking a drag value
+
+You can verify the Force Breakdown against the Cd plot of Run & Monitor with two numbers. Define the drag coefficient as
+
+$$C_D = \frac{F_D}{\tfrac{1}{2}\,U_\infty^2\,A_\text{ref}}$$
+
+where $F_D$ is the total drag in the table, $U_\infty$ the inlet speed, and $A_\text{ref}$ the reference area set in Case Setup. In the kinematic units of `simpleFoam`, the density cancels. The numbers below are illustrative, not output of a real run.
+
+1. Read the total drag from the **Total** row of **Along the case axes**, for example $F_D = 5.0$ in the units printed in the column header.
+2. Take $U_\infty = 20$ m/s (44.7 mph) and $A_\text{ref} = 0.1\ \text{m}^2$ (1.08 ft^2).
+3. Compute $C_D = 5.0 / (0.5 \times 400 \times 0.1) = 0.25$.
+4. Compare with the last value of the Cd plot (Chapter 23). The two agree to the digits shown when the case is converged.
+
+*Source: definition of the drag coefficient; the reference area and inlet speed come from Case Setup. Assumes the force unit in the table column header is the kinematic unit with density 1. If the header shows another unit, scale accordingly.*
+
+If they disagree, the usual causes are a different reference area, force monitoring that used another patch set, or results from a different run. Click **Reload Results** and read the run line first.
+
+## Workflow recipes
+
+| Goal | Steps |
+|---|---|
+| Check that the flow is plausible | **Colour by** `U`, then `p`. Look for stagnation at the nose and a wake behind. |
+| Find the cell with the highest speed | Compare the `U` maximum in the field summary with the coloured mesh. |
+| Read a value at a known place | **Add Cut Plane**, click near the point, read the readout. |
+| Compare two designs | Export a report for each run (Chapter 26) and compare the files. |
+| Judge wall treatment | Choose **y+** in **Field**, then compare against the wall-function range. |
+
+: Common tasks. {#tbl:s05-recipes}
 
 ## Messages and what to do
 
@@ -144,6 +223,8 @@ The **Report Preview** shows the first lines exactly as written. It also shows `
 | `Could not read the case: <file> is damaged: <detail>.` | Corrupt file. | Re-run the mesher or solver. |
 | `Time <t> may be incomplete: a stopped reconstruct was writing it ... Re-run, or reconstruct it by hand, before trusting these results.` | Warning, not an error. | Re-run before trusting the numbers. |
 | `Could not start loading the result fields: the system refused a new thread.` | System limit. | Close programs, **Retry**. |
+
+: Load and read messages. {#tbl:24-6-messages-and-what-to-do}
 
 **Reload Results** re-reads the case from disk, and so does **Retry**.
 
