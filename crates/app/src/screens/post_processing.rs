@@ -665,11 +665,9 @@ impl PostProcessing {
         if let Some(values) = fields.scalar_values(name, n) {
             return Some(values);
         }
-        fields.vector_values(name, n).map(|vs| {
-            vs.iter()
-                .map(|v| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt())
-                .collect()
-        })
+        fields
+            .vector_values(name, n)
+            .map(|vs| post_processing::field_stats::magnitudes(&vs))
     }
 
     fn display_name(&self, name: &str) -> String {
@@ -710,9 +708,10 @@ impl PostProcessing {
                 if values.is_empty() {
                     return None;
                 }
-                let min = values.iter().copied().fold(f64::INFINITY, f64::min);
-                let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                let mean = values.iter().sum::<f64>() / values.len() as f64;
+                // Computed on the worker threads: min and max are exact, the mean agrees with
+                // the plain sum to rounding (see `field_stats`).
+                let post_processing::field_stats::FieldStats { min, max, mean } =
+                    post_processing::field_stats::stats(&values)?;
                 Some(with_unit(
                     format!(
                         "{}: min {} · max {} · mean {}",
@@ -733,33 +732,61 @@ impl PostProcessing {
     pub fn boundary_surface(&self) -> Option<(TriangleMesh, Vec<[f32; 3]>)> {
         let mesh = self.poly_mesh.as_ref()?;
         let values = self.cell_magnitudes(&self.color_field)?;
-        let min = values.iter().copied().fold(f64::INFINITY, f64::min);
-        let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let (min, max) = post_processing::field_stats::min_max(&values);
         let span = max - min;
         let vertices = mesh
             .points
             .iter()
             .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
             .collect();
-        let mut triangles = Vec::new();
-        let mut colors = Vec::new();
-        for face in &mesh.boundary_faces {
-            let value = *values.get(face.owner_cell)?;
-            let t = if span > 0.0 {
-                ((value - min) / span) as f32
-            } else {
-                0.5
-            };
-            let color = theme::colormap(t);
-            for k in 1..face.vertices.len().saturating_sub(1) {
-                triangles.push([
-                    face.vertices[0] as u32,
-                    face.vertices[k] as u32,
-                    face.vertices[k + 1] as u32,
-                ]);
-                colors.push(color);
-            }
+        // A boundary face whose owner cell has no value means no surface at all.
+        if mesh
+            .boundary_faces
+            .iter()
+            .any(|f| f.owner_cell >= values.len())
+        {
+            return None;
         }
+        // Faces are fanned and coloured in fixed-size groups on the worker threads, then joined
+        // in face order, so the surface is identical to the serial loop's.
+        let fan = |faces: &[post_processing::poly_mesh::BoundaryFace]| {
+            let mut triangles = Vec::new();
+            let mut colors = Vec::new();
+            for face in faces {
+                let value = values[face.owner_cell];
+                let t = if span > 0.0 {
+                    ((value - min) / span) as f32
+                } else {
+                    0.5
+                };
+                let color = theme::colormap(t);
+                for k in 1..face.vertices.len().saturating_sub(1) {
+                    triangles.push([
+                        face.vertices[0] as u32,
+                        face.vertices[k] as u32,
+                        face.vertices[k + 1] as u32,
+                    ]);
+                    colors.push(color);
+                }
+            }
+            (triangles, colors)
+        };
+        let (triangles, colors): (Vec<[u32; 3]>, Vec<[f32; 3]>) =
+            if parallel::worth_parallel_over(mesh.boundary_faces.len(), 4096) {
+                use parallel::prelude::*;
+                let groups: Vec<_> =
+                    parallel::install(|| mesh.boundary_faces.par_chunks(4096).map(fan).collect());
+                let triangle_total = groups.iter().map(|g| g.0.len()).sum();
+                let mut triangles = Vec::with_capacity(triangle_total);
+                let mut colors = Vec::with_capacity(triangle_total);
+                for (t, c) in groups {
+                    triangles.extend(t);
+                    colors.extend(c);
+                }
+                (triangles, colors)
+            } else {
+                fan(&mesh.boundary_faces)
+            };
         Some((
             TriangleMesh {
                 vertices,
@@ -782,8 +809,7 @@ impl PostProcessing {
     /// The viewport legend: which field colours the surface, over which range.
     pub fn color_legend(&self) -> Option<String> {
         let values = self.cell_magnitudes(&self.color_field)?;
-        let min = values.iter().copied().fold(f64::INFINITY, f64::min);
-        let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let (min, max) = post_processing::field_stats::min_max(&values);
         Some(with_unit(
             format!(
                 "Colour: {} from {} (low) to {} (high)",

@@ -96,6 +96,10 @@ pub struct RunMonitoring {
     pub error: Option<ErrorBanner>,
     pub run_started_at: Option<std::time::Instant>,
     session: Option<RunSession>,
+    /// Plot point lists grown incrementally from the session's append-only samples, so the
+    /// plots are not rebuilt from the whole history every frame (see `plot_series`).
+    residual_series: run_control::plot_series::ResidualSeries,
+    force_series: run_control::plot_series::ForceCoeffSeries,
     pub history: RunHistory,
     current_run_id: Option<String>,
     pub case_dir: PathBuf,
@@ -141,6 +145,8 @@ impl Default for RunMonitoring {
             error: None,
             run_started_at: None,
             session: None,
+            residual_series: Default::default(),
+            force_series: Default::default(),
             history: RunHistory::default(),
             current_run_id: None,
             case_dir: std::env::temp_dir().join("stokesfoam-case"),
@@ -296,6 +302,8 @@ impl RunMonitoring {
                 });
                 self.save_history();
                 self.session = Some(session);
+                self.residual_series.clear();
+                self.force_series.clear();
                 self.error = None;
                 self.run_started_at = Some(std::time::Instant::now());
                 self.state = ScreenState::Loading;
@@ -752,26 +760,28 @@ impl RunMonitoring {
             }
         }
 
-        let samples = self.samples();
+        let (residual_series, force_series) = (&mut self.residual_series, &mut self.force_series);
+        if let Some(session) = &self.session {
+            residual_series.update(session.samples());
+            force_series.update(session.force_coeff_samples());
+        } else {
+            residual_series.clear();
+            force_series.clear();
+        }
         egui_plot::Plot::new("residual_plot")
             .height(220.0)
             .y_axis_label("Residual")
             .x_axis_label("Iteration")
             .show(ui, |plot_ui| {
-                let field_names: std::collections::BTreeSet<&String> =
-                    samples.iter().flat_map(|s| s.fields.keys()).collect();
-                for field in field_names {
-                    let points: egui_plot::PlotPoints = samples
-                        .iter()
-                        .filter_map(|s| s.fields.get(field).map(|r| [s.iteration as f64, *r]))
-                        .collect();
-                    plot_ui.line(egui_plot::Line::new(points).name(field));
+                for (field, points) in self.residual_series.drawn() {
+                    plot_ui.line(
+                        egui_plot::Line::new(egui_plot::PlotPoints::from(points)).name(field),
+                    );
                 }
             });
 
-        let force_coeffs = self.force_coeff_samples();
         ui.label("Force coefficients");
-        if force_coeffs.is_empty() {
+        if self.force_coeff_samples().is_empty() {
             ui.label(FORCE_COEFFS_EMPTY_TEXT);
         }
         egui_plot::Plot::new("force_coeffs_plot")
@@ -779,20 +789,10 @@ impl RunMonitoring {
             .y_axis_label("Coefficient")
             .x_axis_label("Iteration")
             .show(ui, |plot_ui| {
-                for (label, pick) in [
-                    (
-                        "Cl",
-                        (|s: &run_control::force_coeffs::ForceCoeffSample| s.cl)
-                            as fn(&run_control::force_coeffs::ForceCoeffSample) -> f64,
-                    ),
-                    ("Cd", |s| s.cd),
-                    ("Cm", |s| s.cm),
-                ] {
-                    let points: egui_plot::PlotPoints = force_coeffs
-                        .iter()
-                        .map(|s| [s.iteration as f64, pick(s)])
-                        .collect();
-                    plot_ui.line(egui_plot::Line::new(points).name(label));
+                for (label, points) in self.force_series.drawn() {
+                    plot_ui.line(
+                        egui_plot::Line::new(egui_plot::PlotPoints::from(points)).name(label),
+                    );
                 }
             });
 

@@ -16,6 +16,7 @@ path = "src/main.rs"
 wsl2-bridge = { path = "../wsl2-bridge" }
 stub-backend = { path = "../stub-backend" }
 geometry = { path = "../geometry" }
+parallel = { path = "../parallel" }
 meshing = { path = "../meshing" }
 project-store = { path = "../project-store" }
 case-writer = { path = "../case-writer" }
