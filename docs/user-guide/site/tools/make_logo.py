@@ -68,6 +68,8 @@ def main() -> None:
     fav = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><title>StokesFOAM</title>'
            f'<rect width="64" height="64" rx="12" fill="{DARK["bg"]}"/>{mark(DARK["ink"], DARK["blue"], 4)}</svg>\n')
     (img / "favicon.svg").write_text(fav, encoding="utf-8")
+    (img / "mark-light.svg").write_text(
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">{mark(LIGHT["ink"], LIGHT["blue"])}</svg>\n', encoding="utf-8")
 
     # "Benny" name wordmark, Instrument Sans 700, letter-spacing -0.025em
     size = 40.0

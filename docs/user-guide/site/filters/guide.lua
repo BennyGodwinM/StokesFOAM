@@ -264,6 +264,8 @@ local function pass_b_div(d)
     local num = d.attributes['data-num']
     if TARGET == 'latex' then
       local math = d.content[1].content[1]
+      local mt = math.text:gsub('^%s+', ''):gsub('%s+$', ''):gsub('\n%s*\n', '\n')
+      math = {text = mt}
       local blocks = pandoc.List({pandoc.RawBlock('latex',
         '\\begin{equation}\\label{' .. d.identifier .. '}\n' .. math.text .. '\n\\end{equation}')})
       return blocks
