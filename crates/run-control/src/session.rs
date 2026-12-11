@@ -1009,6 +1009,46 @@ impl RunSession {
         Ok(session)
     }
 
+    /// RUN-02 "post only": brings the final time of a parallel run whose results are only in
+    /// its `processor<N>` folders to the case root (`reconstructPar -latestTime -newTimes`),
+    /// with no mesh and no solver, so Post-Processing can open it. The run is `Finished` once
+    /// the reconstruct exits 0 and `Failed` (naming reconstructPar) otherwise; Stop works as in
+    /// any stage, and a stopped or failed reconstruct leaves no half-written root time behind
+    /// (issue #84). A case with no `processor<N>` folder is refused before anything starts.
+    pub fn reconstruct_only(
+        installation: &OpenFoamInstallation,
+        case_dir: &Path,
+        backend: Box<dyn Backend + Send>,
+    ) -> Result<Self, BackendError> {
+        if let Some(reason) = wsl2_bridge::unconfirmed_refusal(case_dir) {
+            return Err(BackendError::ProcessError(reason));
+        }
+        let processors = processor_dirs(case_dir).len();
+        if processors == 0 {
+            return Err(BackendError::ProcessError(
+                "Could not reconstruct the results: the case has no processor folders of a \
+                 parallel run. Open the case on Post-Processing as it is, or run it in \
+                 parallel first."
+                    .to_string(),
+            ));
+        }
+        let case_dir_arg = wsl2_bridge::windows_to_wsl_path(case_dir)
+            .map_err(|e| BackendError::ProcessError(e.to_string()))?;
+        let mut session = Self::assemble(
+            backend,
+            installation,
+            case_dir,
+            case_dir_arg,
+            processors as u32,
+            Stage::Reconstructing,
+        );
+        session.log_text =
+            "StokesFOAM: reconstructing the final time of the parallel results (post only)\n"
+                .to_string();
+        session.start_reconstruct();
+        Ok(session)
+    }
+
     fn assemble(
         backend: Box<dyn Backend + Send>,
         installation: &OpenFoamInstallation,
@@ -2083,6 +2123,120 @@ mod tests {
         assert_eq!(iterations, vec![1, 2, 3]);
         assert_eq!(session.status, RunStatus::Finished);
         assert!(session.log_text().contains("reconnected to simpleFoam"));
+    }
+
+    /// RUN-02 "post only": a parallel run's results are reconstructed alone — only
+    /// `reconstructPar -latestTime -newTimes` runs, no mesher and no solver — and the run ends
+    /// Finished; a failing reconstruct fails naming it; a case with no processor folders is
+    /// refused before anything starts.
+    #[test]
+    fn test_run_02_post_only_reconstructs_without_meshing_or_solving() {
+        let dir = unique_dir("run02-post");
+        std::fs::create_dir_all(dir.join("processor0/100")).unwrap();
+        std::fs::create_dir_all(dir.join("processor1/100")).unwrap();
+        let backend = StubBackend::new().with_delay_polls(1).with_exit_code(0);
+        let obs = backend.observations();
+        let mut session = RunSession::reconstruct_only(&v2406(), &dir, Box::new(backend)).unwrap();
+        assert_eq!(session.stage_text(), Some("Reconstructing the final time"));
+        while session.status == RunStatus::Running {
+            session.poll();
+        }
+        assert_eq!(session.status, RunStatus::Finished);
+        let launched: Vec<(String, Vec<String>)> = obs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|o| (o.launched.clone(), o.args.clone()))
+            .collect();
+        assert_eq!(launched.len(), 1, "{launched:?}");
+        assert_eq!(launched[0].0, "reconstructPar");
+        assert_eq!(launched[0].1[..2], ["-latestTime", "-newTimes"]);
+        assert!(!dir.join(RECONSTRUCT_MARKER).exists());
+
+        let failing = StubBackend::new().with_delay_polls(1).with_exit_code(1);
+        let mut session = RunSession::reconstruct_only(&v2406(), &dir, Box::new(failing)).unwrap();
+        while session.status == RunStatus::Running {
+            session.poll();
+        }
+        assert_eq!(session.status, RunStatus::Failed);
+        assert!(
+            matches!(&session.failure, Some(RunFailure::ProgramExited { program, .. }) if program == "reconstructPar"),
+            "{:?}",
+            session.failure
+        );
+
+        let empty = unique_dir("run02-post-empty");
+        let refused = RunSession::reconstruct_only(&v2406(), &empty, Box::new(StubBackend::new()));
+        match refused {
+            Err(BackendError::ProcessError(why)) => {
+                assert!(why.contains("no processor folders"), "{why}");
+                assert!(why.ends_with("first."), "{why}");
+            }
+            other => panic!("expected a refusal, got {:?}", other.map(|s| s.status)),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&empty);
+    }
+
+    /// REL-13 — Given a run whose GUI crashed mid-solve (the session is lost without any
+    /// cleanup), When the app starts again and reconnects to the solver, Then the residual
+    /// history and the force history both show from iteration 1 with zero missing points: both
+    /// are rebuilt from the files on disk (the solver log, postProcessing/forceCoeffs), not from
+    /// anything the crashed GUI held in memory.
+    #[test]
+    fn test_rel_13_crash_and_restart_shows_every_residual_and_force_point() {
+        let dir = unique_dir("rel13-crash");
+        let post = dir.join("postProcessing/forceCoeffs1/0");
+        std::fs::create_dir_all(&post).unwrap();
+        let force_rows = |n: u32| {
+            let mut text = "# Time Cm Cd Cl\n".to_string();
+            for i in 1..=n {
+                text.push_str(&format!("{i} 0.01 0.0{i} 0.03\n"));
+            }
+            text
+        };
+        std::fs::write(post.join("forceCoeffs.dat"), force_rows(3)).unwrap();
+
+        // The first run of the app sees three iterations, then crashes: nothing it held in
+        // memory survives, and its Drop never runs.
+        let mut batches = vec![residual_lines(3)];
+        batches.extend(std::iter::repeat_n(Vec::new(), 50));
+        let backend = StubBackend::new()
+            .with_output_per_poll(batches)
+            .with_exit_code(0);
+        let mut first = RunSession::start_with(&v2406(), &dir, Box::new(backend), 1, true).unwrap();
+        for _ in 0..10 {
+            first.poll();
+        }
+        assert_eq!(first.samples().len(), 3, "the first run saw iterations 1-3");
+        assert_eq!(first.force_coeff_samples().len(), 3);
+        std::mem::forget(first);
+
+        // The solver carries on to iteration 6 while the app is down.
+        std::fs::write(post.join("forceCoeffs.dat"), force_rows(6)).unwrap();
+        let process = DetachedProcess {
+            pid: 4242,
+            program: "simpleFoam".to_string(),
+            files: solver_run_files("/mnt/c/case", "simpleFoam"),
+        };
+        let backend = StubBackend::new()
+            .with_output(residual_lines(6))
+            .with_delay_polls(1)
+            .with_exit_code(0);
+        let mut session =
+            RunSession::reattach(&v2406(), &dir, Box::new(backend), 1, &process).unwrap();
+        while session.status == RunStatus::Running {
+            session.poll();
+        }
+        let residual_points: Vec<u32> = session.samples().iter().map(|s| s.iteration).collect();
+        assert_eq!(residual_points, (1..=6).collect::<Vec<_>>());
+        let force_points: Vec<u32> = session
+            .force_coeff_samples()
+            .iter()
+            .map(|s| s.iteration)
+            .collect();
+        assert_eq!(force_points, (1..=6).collect::<Vec<_>>());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// REL-11: a solver that ended unobserved, with no exit code and no `End` line, fails under

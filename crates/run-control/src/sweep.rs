@@ -9,6 +9,9 @@
 //! concurrency = 2                          # at most this many cases run at once
 //! case_timeout_minutes = 120               # optional: ONE budget for the whole case (mesh plus
 //!                                          # solve), counted from when it started (issue #92)
+//! cores_per_case = 4                       # optional (RUN-01): each case's solver decomposed
+//!                                          # over this many cores; 1 (the default) runs it
+//!                                          # single-process
 //!
 //! [[combinations]]
 //! end_time = 500
@@ -101,6 +104,10 @@ pub struct SweepFile {
     /// started is stopped and fails as timed out. `None` (the key left out) sets no limit; a
     /// running sweep can then still be stopped with Ctrl+C.
     pub case_timeout: Option<Duration>,
+    /// RUN-01: `cores_per_case` — each case's solver runs decomposed over this many cores
+    /// (`decomposePar`, `mpirun -np`, `reconstructPar`), the same pipeline the GUI's Solve runs.
+    /// 1, the default, runs every case single-process.
+    pub cores_per_case: u32,
     pub combinations: Vec<toml::Table>,
 }
 
@@ -111,8 +118,12 @@ struct RawSweepFile {
     base_case: PathBuf,
     concurrency: usize,
     case_timeout_minutes: Option<toml::Value>,
+    cores_per_case: Option<toml::Value>,
     combinations: Vec<toml::Table>,
 }
+
+/// RUN-01: the largest `cores_per_case` a sweep file may ask for.
+pub const MAX_CORES_PER_CASE: i64 = 1024;
 
 /// The project file suffix, shared with the GUI's project files.
 pub const PROJECT_FILE_SUFFIX: &str = ".stokesfoam.json";
@@ -155,6 +166,19 @@ pub fn parse_sweep_file(path: &Path) -> Result<SweepFile, SweepError> {
                 ))
             })?)
         }
+    };
+    let cores_per_case = match &raw.cores_per_case {
+        None => 1,
+        Some(value) => match value {
+            toml::Value::Integer(i) if *i >= 1 && *i <= MAX_CORES_PER_CASE => *i as u32,
+            _ => {
+                return Err(SweepError(format!(
+                    "sweep file is invalid: cores_per_case is {value}, which is not a whole \
+                     number from 1 to {MAX_CORES_PER_CASE}. Give it the number of cores each \
+                     case should use, or remove it to run each case on one core, then try again."
+                )))
+            }
+        },
     };
     if raw.combinations.is_empty() {
         return Err(SweepError(
@@ -219,6 +243,7 @@ pub fn parse_sweep_file(path: &Path) -> Result<SweepFile, SweepError> {
         base_case: resolve(raw.base_case),
         concurrency: raw.concurrency,
         case_timeout,
+        cores_per_case,
         combinations: raw.combinations,
     })
 }
@@ -442,6 +467,8 @@ pub enum CaseStop {
 pub struct SweepControl {
     pub cancel: Arc<AtomicBool>,
     pub case_timeout: Option<Duration>,
+    /// RUN-01: the cores each case's solver runs on (0 and 1 both mean single-process).
+    pub cores: u32,
 }
 
 /// How often a case's watchdog checks for Ctrl+C and its timeout.
@@ -652,15 +679,17 @@ pub(crate) fn run_one_case(
         outcome.failure = Some(reason);
         return outcome;
     }
-    // Headless sweep cases each run single-process; concurrency comes from running several
-    // cases at once (the sweep's own concurrency limit), not from decomposing any one of them.
-    let mut session = match RunSession::start(installation, &outcome.dir, backend, 1) {
-        Ok(session) => session,
-        Err(e) => {
-            outcome.failure = Some(start_error_text(&e));
-            return outcome;
-        }
-    };
+    // RUN-01: a case runs single-process unless the sweep asks for `cores_per_case`; then
+    // RunSession decomposes it, runs the solver under mpirun and reconstructs the result, as
+    // the GUI's Solve does. The sweep's `concurrency` still limits how many cases run at once.
+    let mut session =
+        match RunSession::start(installation, &outcome.dir, backend, control.cores.max(1)) {
+            Ok(session) => session,
+            Err(e) => {
+                outcome.failure = Some(start_error_text(&e));
+                return outcome;
+            }
+        };
     let mut stop_problem = None;
     while session.status == RunStatus::Running {
         if stop.load(Ordering::SeqCst) {
@@ -1403,6 +1432,84 @@ mod pre_solve_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// RUN-01: `cores_per_case` is optional (1 when left out); when given it must be a whole
+    /// number of cores from 1 to MAX_CORES_PER_CASE.
+    #[test]
+    fn test_run_01_cores_per_case_is_parsed_and_validated() {
+        let folder = case_dir("cores-parse");
+        let parse = |extra: &str| {
+            std::fs::write(
+                folder.join("sweep.toml"),
+                format!(
+                    "project = \"P.stokesfoam.json\"\nbase_case = \"b\"\nconcurrency = 1\n\
+                     {extra}\n[[combinations]]\nend_time = 1\n"
+                ),
+            )
+            .unwrap();
+            parse_sweep_file(&folder.join("sweep.toml"))
+        };
+        assert_eq!(parse("").unwrap().cores_per_case, 1);
+        assert_eq!(parse("cores_per_case = 4").unwrap().cores_per_case, 4);
+        for bad in ["0", "-2", "1.5", "\"four\"", "1025"] {
+            let err = parse(&format!("cores_per_case = {bad}")).unwrap_err();
+            assert!(
+                err.0
+                    .starts_with("sweep file is invalid: cores_per_case is "),
+                "{bad}: {err}"
+            );
+            assert!(err.0.ends_with("then try again."), "{bad}: {err}");
+        }
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// RUN-01: a case run with more than one core is decomposed, solved under mpirun on that
+    /// many processes and reconstructed; one core runs the solver alone.
+    #[test]
+    fn test_run_01_headless_case_runs_on_the_requested_cores() {
+        let launched = |cores: u32, label: &str| {
+            let dir = case_dir(label);
+            let backend = StubBackend::new().with_exit_code(0);
+            let obs = backend.observations();
+            let pre_solve: PreSolve = Arc::new(|_, _, _, _| Ok(None));
+            let control = SweepControl {
+                cores,
+                ..SweepControl::default()
+            };
+            let outcome = run_one_case(
+                0,
+                dir.clone(),
+                &v11(),
+                Box::new(backend),
+                &pre_solve,
+                &control,
+            );
+            let programs: Vec<(String, Vec<String>)> = obs
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|o| (o.launched.clone(), o.args.clone()))
+                .collect();
+            let _ = std::fs::remove_dir_all(&dir);
+            (outcome, programs)
+        };
+        let (single, programs) = launched(1, "cores-1");
+        assert!(!single.failed, "{:?}", single.failure);
+        let names: Vec<&str> = programs.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(names, ["foamRun"]);
+
+        let (parallel, programs) = launched(2, "cores-2");
+        assert!(!parallel.failed, "{:?}", parallel.failure);
+        let names: Vec<&str> = programs.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(names.first(), Some(&"decomposePar"), "{programs:?}");
+        assert_eq!(names.last(), Some(&"reconstructPar"), "{programs:?}");
+        assert!(
+            programs
+                .iter()
+                .any(|(p, args)| p == "mpirun" && args.windows(2).any(|w| w == ["-np", "2"])),
+            "{programs:?}"
+        );
+    }
+
     /// Issue #92: `case_timeout_minutes` is optional; when given it must be a positive number.
     #[test]
     fn test_issue_92_case_timeout_minutes_is_parsed_and_validated() {
@@ -1443,6 +1550,7 @@ mod pre_solve_tests {
         SweepControl {
             cancel: Arc::new(AtomicBool::new(false)),
             case_timeout: timeout_ms.map(Duration::from_millis),
+            cores: 1,
         }
     }
 

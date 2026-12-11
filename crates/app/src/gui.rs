@@ -3851,6 +3851,11 @@ impl StokesFoamApp {
         self.post_processing
             .sync(&case_dir, &case_name, signal, entered, now);
         self.post_processing.poll();
+        self.post_processing.poll_reconstruct(now);
+        if self.post_processing.is_reconstructing() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
+        }
 
         match self.post_processing.state {
             PostProcessingScreenState::Empty => {
@@ -3869,7 +3874,11 @@ impl StokesFoamApp {
             }
             PostProcessingScreenState::Error => {
                 if self.post_processing.render_error_state(ui) {
-                    self.post_processing.retry(now);
+                    if self.post_processing.wants_reconstruct() {
+                        self.start_post_only_reconstruct(now);
+                    } else {
+                        self.post_processing.retry(now);
+                    }
                 }
             }
             PostProcessingScreenState::Populated => {
@@ -3889,6 +3898,44 @@ impl StokesFoamApp {
                 }
             }
         }
+    }
+
+    /// RUN-02 "post only": "Reconstruct results" on Post-Processing reconstructs the final time
+    /// of a parallel run whose results are only in its processor folders, with no mesher and
+    /// no solver, then loads the case. Refused while a run is going on in the same case, or with
+    /// no usable OpenFOAM installation.
+    fn start_post_only_reconstruct(&mut self, now: std::time::Instant) {
+        let case_dir = self.post_processing.case_dir.clone();
+        let started = if self.run_monitoring.is_running() {
+            Err(
+                "a run is still going on. Wait for it to end or stop it on Run & Monitor."
+                    .to_string(),
+            )
+        } else {
+            match self.openfoam.usable() {
+                Err(refusal) => {
+                    let banner = refusal.banner();
+                    Err(format!("{} {}", banner.problem, banner.next_action))
+                }
+                Ok(installation) => {
+                    let backend = (self.solver_backend)(&installation);
+                    run_control::session::RunSession::reconstruct_only(
+                        &installation,
+                        &case_dir,
+                        backend,
+                    )
+                    .map_err(|e| match e {
+                        wsl2_bridge::BackendError::ProcessError(why) => why,
+                        other => {
+                            let banner =
+                                crate::screens::run_monitoring::start_failure_banner(other);
+                            format!("{} {}", banner.problem, banner.next_action)
+                        }
+                    })
+                }
+            }
+        };
+        self.post_processing.start_reconstruct(started, now);
     }
 
     /// PRJ-07: File > Export Case… — asks for a folder and writes a clean, portable copy of the

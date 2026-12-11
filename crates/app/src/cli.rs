@@ -61,7 +61,9 @@ pub enum Command {
     /// Cores: the machine's default meshing core count (physical cores − 1) is shared between
     /// the cases that run at once (the sweep's concurrency, or its number of cases if fewer):
     /// each snappyHexMesh gets that count divided by them, rounded down, and at least 1. A case
-    /// left with 1 core meshes serially. The solver of every case runs on 1 core.
+    /// left with 1 core meshes serially. The solver of every case runs on 1 core, or on
+    /// `cores_per_case = <N>` cores when the sweep file sets it (RUN-01): the case is then
+    /// decomposed, solved under `mpirun -np N` and reconstructed.
     ///
     /// Stopping: `case_timeout_minutes = <minutes>` in the sweep file is one budget for the
     /// whole case, meshing plus solving, counted from when the case started; a case still
@@ -445,6 +447,7 @@ pub fn run_script(file: &str, options: &HeadlessOptions) -> i32 {
     let control = run_control::sweep::SweepControl {
         cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         case_timeout: sweep.case_timeout,
+        cores: sweep.cores_per_case,
     };
     install_ctrl_c(std::sync::Arc::clone(&control.cancel));
     if let Some(timeout) = sweep.case_timeout {
