@@ -784,7 +784,17 @@ impl<'a> TabViewer for GeometryDockViewer<'a> {
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
         match tab.as_str() {
             "3D Viewport" => self.app.render_geometry_workspace(ui),
-            "Model Tree" => self.app.geometry.render_geometry_tree(ui),
+            "Model Tree" => {
+                // PRJ-08: the whole project, each item with a right-click menu.
+                let tree = self.app.project_tree();
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if let Some(command) = crate::screens::project_tree::ui(ui, &tree) {
+                            self.app.run_tree_command(command);
+                        }
+                    });
+            }
             "Properties" => {
                 ui.label("No selection.");
             }
@@ -3388,6 +3398,170 @@ impl StokesFoamApp {
                     self.start_solver_run();
                 }
             }
+        }
+    }
+
+    /// PRJ-08: the project tree: the geometry (patches, refinement boxes), the mesh, the case
+    /// setup, the runs and the results, each with its right-click menu.
+    fn project_tree(&self) -> crate::screens::project_tree::TreeNode {
+        use crate::screens::project_tree::{MenuEntry as E, TreeCommand as C, TreeNode as N};
+        let open = |label: &str, tab: usize| E::new(label, C::OpenTab(tab), self.tab_enabled(tab));
+        let g = &self.geometry;
+        let (_, name) = self.project_dir_and_name();
+        let geometry_label = match &g.imported_mesh {
+            Some(mesh) => format!(
+                "Geometry: {} ({})",
+                g.imported_file_name.as_deref().unwrap_or("geometry"),
+                crate::screens::geometry_workspace::count_of(
+                    mesh.triangles.len(),
+                    "triangle",
+                    "triangles"
+                )
+            ),
+            None => "Geometry: none imported".to_string(),
+        };
+        let imported = g.imported_mesh.is_some();
+        let mut geometry_children: Vec<N> = g
+            .patches
+            .patches
+            .iter()
+            .map(|p| {
+                N::new(
+                    format!("Patch '{}' ({} faces)", p.name, p.face_indices.len()),
+                    vec![E::new(
+                        "Select its faces",
+                        C::SelectPatch(p.name.clone()),
+                        true,
+                    )],
+                )
+            })
+            .collect();
+        geometry_children.extend(g.refinement_boxes.iter().enumerate().map(|(i, _)| {
+            N::new(
+                format!("Refinement box {}", i + 1),
+                vec![open("Open Geometry Workspace", 0)],
+            )
+        }));
+        let geometry = N::new(
+            geometry_label,
+            vec![
+                open("Open Geometry Workspace", 0),
+                E::new(
+                    "Repair open edges…",
+                    C::RepairGeometry,
+                    imported && g.watertight_loop_count > 0 && g.pending_repair.is_none(),
+                ),
+                E::new("Add refinement box", C::AddRefinementBox, imported),
+            ],
+        )
+        .with_children(geometry_children);
+        let mesh_label = match &self.mesh.last_outcome {
+            Some(o) if o.stage_failed.is_none() && !o.checks.is_empty() => "Mesh: generated",
+            Some(_) => "Mesh: last attempt failed",
+            None => "Mesh: not generated",
+        };
+        let mesh = N::new(
+            mesh_label,
+            vec![
+                open("Open Mesh Workspace", 1),
+                E::new(
+                    "Open mesh log",
+                    C::OpenMeshLog,
+                    self.mesh.last_outcome.is_some(),
+                ),
+            ],
+        );
+        let setup_label = match (self.case_setup.wizard.solver_family, self.case_setup.solved) {
+            (Some(family), true) => format!("Setup: {} (case written)", family.label()),
+            (Some(family), false) => format!("Setup: {} (not written yet)", family.label()),
+            (None, _) => "Setup: not started".to_string(),
+        };
+        let case_written = self.mesh.case_dir.join("system/controlDict").is_file();
+        let setup = N::new(
+            setup_label,
+            vec![
+                open("Open Case Setup", 2),
+                E::new("Export case…", C::ExportCase, case_written),
+            ],
+        );
+        let records = &self.run_monitoring.history.records;
+        let runs = N::new(
+            format!(
+                "Runs ({})",
+                crate::screens::geometry_workspace::format_count(records.len())
+            ),
+            vec![open("Open Run & Monitor", 3)],
+        )
+        .with_children(
+            records
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    N::new(
+                        format!("{} · {:?}", r.id, r.status),
+                        vec![E::new(
+                            "Open solver log",
+                            C::OpenRunLog(i),
+                            r.log_path.is_some(),
+                        )],
+                    )
+                })
+                .collect(),
+        );
+        let results_open =
+            self.post_processing.state == crate::screens::post_processing::ScreenState::Populated;
+        let results = N::new(
+            if results_open {
+                "Results: open in Post-Processing"
+            } else {
+                "Results: none open"
+            },
+            vec![
+                open("Open Post-Processing", 4),
+                E::new("Export report…", C::ExportReport, results_open),
+            ],
+        );
+        N::new(
+            format!("Project '{name}'"),
+            vec![open("Open History & Trust", 5)],
+        )
+        .with_children(vec![geometry, mesh, setup, runs, results])
+    }
+
+    /// PRJ-08: carries out a project-tree menu entry.
+    fn run_tree_command(&mut self, command: crate::screens::project_tree::TreeCommand) {
+        use crate::screens::project_tree::TreeCommand as C;
+        match command {
+            C::OpenTab(tab) => {
+                if self.tab_enabled(tab) {
+                    self.active_tab = tab;
+                }
+            }
+            C::RepairGeometry => {
+                self.active_tab = 0;
+                self.geometry.repair_confirm_open = true;
+                self.geometry.repair_confirm_needs_initial_focus = true;
+            }
+            C::SelectPatch(name) => {
+                self.active_tab = 0;
+                if let Some(patch) = self
+                    .geometry
+                    .patches
+                    .patches
+                    .iter()
+                    .find(|p| p.name == name)
+                {
+                    self.geometry.selected_faces = patch.face_indices.clone();
+                }
+            }
+            C::AddRefinementBox => {
+                self.active_tab = 0;
+                self.with_undo_snapshot(|app| app.geometry.add_refinement_box());
+            }
+            C::OpenMeshLog => self.open_mesh_log(),
+            C::ExportCase => self.export_case_command(),
+            C::OpenRunLog(index) => self.open_run_log(index),
+            C::ExportReport => self.export_report_command(),
         }
     }
 

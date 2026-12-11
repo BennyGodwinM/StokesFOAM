@@ -13844,15 +13844,15 @@ fn test_run10_queue_cases_from_run_monitoring_and_run_them_in_order() {
 
     let ctx = egui::Context::default();
     let add = crate::screens::run_queue::ADD_CASE_LABEL;
-    let mut output = frames_until_visible(&ctx, &mut app, &[add]);
-    output = click_text_at(&ctx, &mut app, TALL_WINDOW, &output, add);
-    output = click_text_at(&ctx, &mut app, TALL_WINDOW, &output, add);
+    let output = frames_until_visible(&ctx, &mut app, &[add]);
+    let output = click_text_at(&ctx, &mut app, TALL_WINDOW, &output, add);
+    click_text_at(&ctx, &mut app, TALL_WINDOW, &output, add);
     let refusal = "That folder is not an OpenFOAM case: it has no system/controlDict. Choose a \
                    case folder.";
     let output = settled_with(&ctx, &mut app, TALL_WINDOW, &[refusal]);
     let output = click_text_at(&ctx, &mut app, TALL_WINDOW, &output, add);
-    let output = click_text_at(&ctx, &mut app, TALL_WINDOW, &output, add);
-    let output = settled_with(
+    click_text_at(&ctx, &mut app, TALL_WINDOW, &output, add);
+    settled_with(
         &ctx,
         &mut app,
         TALL_WINDOW,
@@ -13890,5 +13890,105 @@ fn test_run10_queue_cases_from_run_monitoring_and_run_them_in_order() {
         .find(|e| e.id == ids[1])
         .unwrap();
     assert_eq!(beta.state, QueueState::Cancelled);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// PRJ-08: the Model Tree shows every object of the project — geometry with its patches and
+/// refinement boxes, mesh, setup, each run, results — and every enabled right-click menu entry,
+/// chosen through the real tree widget, does what it says.
+#[test]
+fn test_prj08_project_tree_items_and_every_menu_entry_work() {
+    use crate::screens::project_tree::{tests::choose, TreeCommand};
+    let (dir, case_dir, mut app, _ctx) = s05_app("prj08-tree");
+    write_reference_case(&case_dir);
+    let stl = dir.join("two_parts.stl");
+    std::fs::write(
+        &stl,
+        geometry::fixtures::two_overlapping_parts_with_gaps_stl(),
+    )
+    .unwrap();
+    app.geometry.import_from_path(&stl);
+    assert!(app.geometry.watertight_loop_count > 0);
+    app.geometry.select_face(0, false);
+    app.geometry.select_face(1, true);
+    app.geometry.name_selected_as_patch("wing");
+    app.geometry.add_refinement_box();
+    let log = case_dir.join("run-0.log");
+    std::fs::write(&log, "Time = 1\n").unwrap();
+    record_run(
+        &mut app,
+        &case_dir,
+        run_control::history::RunStatusRecord::Converged,
+        Some(10),
+    );
+    app.run_monitoring.history.records[0].log_path = Some(log.clone());
+    let opened: Arc<Mutex<Vec<PathBuf>>> = Arc::default();
+    let sink = Arc::clone(&opened);
+    app.log_opener = Box::new(move |path| {
+        sink.lock().unwrap().push(path.to_path_buf());
+        Ok(())
+    });
+    let export_to = dir.join("exported");
+    let target = export_to.clone();
+    app.case_export_dialog = Box::new(move |_| Some(target.clone()));
+
+    let tree = app.project_tree();
+    let labels: Vec<String> = tree.walk().iter().map(|n| n.label.clone()).collect();
+    for wanted in [
+        "Project 'Post Study'",
+        "Geometry: two_parts.stl (",
+        "Patch 'wing' (2 faces)",
+        "Refinement box 1",
+        "Mesh: ",
+        "Setup: ",
+        "Runs (1)",
+        "run-0 · Converged",
+        "Results: ",
+    ] {
+        assert!(
+            labels.iter().any(|l| l.starts_with(wanted)),
+            "{wanted:?} not in {labels:?}"
+        );
+    }
+
+    // Every enabled entry, chosen by right-click → click in the real widget, then carried out.
+    let mut used = 0;
+    for node in tree.walk() {
+        for entry in node.menu.iter().filter(|e| e.enabled) {
+            let command = choose(&tree, &node.label, &entry.label)
+                .unwrap_or_else(|| panic!("{} → {} chose nothing", node.label, entry.label));
+            assert_eq!(command, entry.command);
+            app.active_tab = 1;
+            app.run_tree_command(command.clone());
+            match &command {
+                TreeCommand::OpenTab(tab) => assert_eq!(app.active_tab, *tab, "{}", entry.label),
+                TreeCommand::RepairGeometry => {
+                    assert!(app.geometry.repair_confirm_open);
+                    assert_eq!(app.active_tab, 0);
+                    app.geometry.repair_confirm_open = false;
+                }
+                TreeCommand::SelectPatch(name) => {
+                    assert_eq!(name, "wing");
+                    assert_eq!(app.geometry.selected_faces, vec![0, 1]);
+                }
+                TreeCommand::AddRefinementBox => {
+                    assert_eq!(app.geometry.refinement_boxes.len(), 2)
+                }
+                TreeCommand::OpenRunLog(0) => {
+                    assert_eq!(opened.lock().unwrap().last(), Some(&log))
+                }
+                TreeCommand::ExportCase => {
+                    assert!(
+                        export_to.join("Allrun").is_file(),
+                        "{:?}",
+                        app.project_banner
+                    )
+                }
+                other => panic!("unexpected enabled entry {other:?}"),
+            }
+            used += 1;
+        }
+    }
+    assert!(used >= 10, "only {used} entries exercised");
     let _ = std::fs::remove_dir_all(&dir);
 }
