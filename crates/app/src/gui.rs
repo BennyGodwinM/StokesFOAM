@@ -597,6 +597,8 @@ struct StokesFoamApp {
     /// and the "Discard this record?" confirmation is open, still to take focus.
     unrecorded_collapsed: bool,
     unrecorded_confirm_open: bool,
+    /// BAS-16: the first-start check's setup guide.
+    setup_guide: crate::screens::setup_guide::SetupGuide,
     unrecorded_confirm_needs_focus: bool,
     /// Issue #177: Tab stays inside the "Discard this record?" confirmation while it is open.
     unrecorded_confirm_focus: crate::widgets::modal::ModalFocus,
@@ -1009,6 +1011,7 @@ impl StokesFoamApp {
             recent_projects: RecentProjects::default(),
             unrecorded_collapsed: false,
             unrecorded_confirm_open: false,
+            setup_guide: Default::default(),
             unrecorded_confirm_needs_focus: false,
             unrecorded_confirm_focus: crate::widgets::modal::ModalFocus::default(),
             unrecorded_confirm_return: None,
@@ -2397,6 +2400,7 @@ impl StokesFoamApp {
             || self.geometry.recover_dialog_open
             || self.switch_confirm.is_some()
             || self.unrecorded_confirm_open
+            || self.setup_guide.open
             || self.run_monitoring.modal_open()
             || self.case_setup.modal_open()
             || self.history_trust.modal_open()
@@ -2504,6 +2508,8 @@ impl StokesFoamApp {
             self.openfoam
                 .set_wake(std::sync::Arc::new(move || wake_ctx.request_repaint()));
             self.openfoam.start_detection();
+            // BAS-16: this startup detection is the first-start check.
+            self.setup_guide.watching = true;
         }
         // TOR-04-YpbpMsh: the convergence study uses the chosen installation too.
         self.history_trust.convergence.installation =
@@ -2846,6 +2852,16 @@ impl StokesFoamApp {
         if general_action.open_openfoam {
             self.openfoam.open_screen(general_action.invoker);
         }
+        // BAS-16: the first-start check's guide, once the startup detection has settled.
+        self.setup_guide.update(&self.openfoam.detection);
+        let guide = self.setup_guide.render(ctx);
+        if guide.check_again {
+            self.openfoam.start_detection();
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        if guide.open_settings {
+            self.openfoam.open_screen(None);
+        }
 
         // Last, so everything this frame changed (a project opened or recovered, the window
         // moved) is what gets saved.
@@ -3138,6 +3154,7 @@ impl eframe::App for StokesFoamApp {
         self.history_trust.convergence.filter_modal_input(raw_input);
         self.openfoam.filter_modal_input(raw_input);
         self.general.filter_modal_input(raw_input);
+        self.setup_guide.filter_modal_input(raw_input);
     }
 
     /// TOR-08-9pSr1Ek: called only on a clean shutdown (never on a force-kill or power cut) —

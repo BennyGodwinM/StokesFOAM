@@ -6124,6 +6124,79 @@ fn test_tor_04_wjjeuwt_choice_survives_a_relaunch() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// BAS-16 — Given a machine with WSL2 but no OpenFOAM, When the application starts, Then the
+/// first-start check opens the "Set up OpenFOAM" guide naming what to install, with "Not now"
+/// focused; And once OpenFOAM is installed, "Check again" finds it, the guide closes and the
+/// installation is chosen.
+#[test]
+fn test_bas_16_first_start_check_guides_the_install_then_finds_it() {
+    use crate::screens::setup_guide::{CHECK_AGAIN_LABEL, NOT_NOW_LABEL, SETUP_GUIDE_TITLE};
+    let mut app = StokesFoamApp::from_persisted(PersistedState::default(), Mode::Dark, false, None);
+    let probe = Arc::new(FixtureProbe::new().with_distribution("Ubuntu"));
+    app.openfoam.set_probe(probe.clone());
+    let ctx = egui::Context::default();
+    let output = frames_until_visible(&ctx, &mut app, &[SETUP_GUIDE_TITLE, CHECK_AGAIN_LABEL]);
+    assert!(app.any_modal_open(), "the guide is modal");
+    let shown = text_list(&output);
+    assert!(
+        shown
+            .iter()
+            .any(|t| t.starts_with("WSL2 is installed, but no OpenFOAM")),
+        "{shown:?}"
+    );
+    assert!(shown.iter().any(|t| t.contains("openfoam2406-default")));
+    frame(&ctx, &mut app, vec![]);
+    let not_now = app.setup_guide.button_ids[2];
+    assert_eq!(
+        ctx.memory(|m| m.focused()),
+        Some(not_now),
+        "the safe option has focus"
+    );
+
+    // The user installs OpenFOAM v2406, then checks again.
+    probe.install("Ubuntu", "/usr/lib/openfoam/openfoam2406", "v2406");
+    let shown = frame(&ctx, &mut app, vec![]);
+    click(&ctx, &mut app, &shown, CHECK_AGAIN_LABEL);
+    frames_until(&ctx, &mut app, "the check again finishing", |app| {
+        !app.setup_guide.open
+    });
+    assert_eq!(
+        app.openfoam.choice.chosen,
+        Some(v2406()),
+        "the single one is chosen"
+    );
+    let shown = text_list(&frame(&ctx, &mut app, vec![]));
+    assert!(!shown
+        .iter()
+        .any(|t| t == SETUP_GUIDE_TITLE || t == NOT_NOW_LABEL));
+    force_stop_launch(app);
+}
+
+/// BAS-16: with OpenFOAM found at startup, the first-start check shows nothing.
+#[test]
+fn test_bas_16_no_guide_when_openfoam_is_found() {
+    let mut app = StokesFoamApp::from_persisted(PersistedState::default(), Mode::Dark, false, None);
+    app.openfoam
+        .set_probe(Arc::new(FixtureProbe::new().with_install(
+            "Ubuntu",
+            "/usr/lib/openfoam/openfoam2406",
+            "v2406",
+        )));
+    let ctx = egui::Context::default();
+    frames_until(&ctx, &mut app, "startup detection", |app| {
+        matches!(
+            app.openfoam.detection,
+            crate::screens::openfoam_settings::DetectionState::Done(_)
+        )
+    });
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    assert!(!app.setup_guide.open);
+    assert!(!app.any_modal_open());
+    force_stop_launch(app);
+}
+
 /// TOR-04-wjEjkTu — Given 11 at /opt/openfoam11 was chosen and has since been removed while
 /// v2406 remains, When the application starts, Then S-07 names it missing, And v2406 is not
 /// shown as the chosen installation (nothing is chosen in its place).
