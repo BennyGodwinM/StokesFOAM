@@ -22,7 +22,28 @@ use std::path::Path;
 
 /// Entry kinds that record an action on the log itself rather than a value edit — never
 /// replayed into the case, never themselves suppressible.
-pub const META_KINDS: [&str; 3] = ["suppression", "dependency_resolution", "restoration"];
+pub const META_KINDS: [&str; 5] = [
+    "suppression",
+    "dependency_resolution",
+    "restoration",
+    "rollback",
+    "rollback_undo",
+];
+
+/// The kind of every entry for an edit outside Case Setup (geometry, patches, domain, refinement
+/// boxes, material point, mesh settings, core count). Its [`ChangeEntry::category`] says which.
+pub const PROJECT_EDIT_KIND: &str = "project_edit";
+
+/// The values of [`ChangeEntry::category`] on a [`PROJECT_EDIT_KIND`] entry.
+pub mod category {
+    pub const GEOMETRY: &str = "geometry";
+    pub const PATCH: &str = "patch";
+    pub const DOMAIN: &str = "domain";
+    pub const REFINEMENT_BOX: &str = "refinement_box";
+    pub const MATERIAL_POINT: &str = "material_point";
+    pub const MESH_SETTING: &str = "mesh_setting";
+    pub const CORE_COUNT: &str = "core_count";
+}
 
 /// The kind every field-level edit carries — the only kind that can be suppressed (a legacy
 /// `mesh_quality_override` entry, for one, has no field value to replay).
@@ -64,6 +85,29 @@ pub struct ChangeEntry {
     /// change it brings back (the undo of a suppression, itself an appended entry).
     #[serde(default)]
     pub restores: Option<u64>,
+    /// Epic czhzI0d (TOR-06-xNpQNiR): the id of the snapshot of the case right after this change,
+    /// kept in the project's snapshot store. `None` for a change recorded before snapshots were
+    /// kept — it cannot be suppressed or rolled back to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<String>,
+    /// On a `"rollback"` entry: the id of the snapshot of the case as it was just before the
+    /// rollback, which "Undo rollback" restores (TOR-06-q2GCtyK).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_snapshot: Option<String>,
+    /// Which part of the case a [`PROJECT_EDIT_KIND`] entry edits (see [`category`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    /// The parts of the case this edit wrote, as dotted names (`domain.upstream_chords`,
+    /// `geometry.patches.patches.*` for a list replaced as a whole) — never file paths. Two
+    /// changes whose parts overlap without being identical depend on each other.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub touches: Vec<String>,
+    /// Set only on a `"rollback"` entry: the 1-based ordinal of the change the case went back to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rolls_back_to: Option<u64>,
+    /// Set only on a `"rollback_undo"` entry: the ordinal of the `"rollback"` entry it undoes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undoes_rollback: Option<u64>,
 }
 
 impl ChangeEntry {
@@ -392,6 +436,9 @@ pub fn append_entries(
     Ok(())
 }
 
+mod rollback;
+pub use rollback::{RollbackOutcome, Suppressibility};
+
 pub fn history_path(project_dir: &Path, project_name: &str) -> std::path::PathBuf {
     project_dir.join(format!("{project_name}.history.jsonl"))
 }
@@ -430,6 +477,9 @@ pub struct SuppressOutcome {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ChangeLog {
     entries: Vec<ChangeEntry>,
+    /// Derived from `entries` (never stored): for each entry, the ordinal of the `"rollback"`
+    /// entry that currently marks it "Rolled back", if any.
+    rolled_back: Vec<Option<u64>>,
 }
 
 impl ChangeLog {
@@ -460,7 +510,12 @@ impl ChangeLog {
             })?;
             entries.push(entry);
         }
-        Ok(Self { entries })
+        let mut log = Self {
+            entries,
+            rolled_back: Vec::new(),
+        };
+        log.recompute_rollback_marks();
+        Ok(log)
     }
 
     pub fn entries(&self) -> &[ChangeEntry] {
@@ -480,11 +535,12 @@ impl ChangeLog {
     /// screen's log never shows an effect that was never actually saved.
     pub fn truncate(&mut self, len: usize) {
         self.entries.truncate(len);
+        self.recompute_rollback_marks();
     }
 
     /// Appends a field-level edit and returns its 1-based ordinal ("change #N").
     pub fn record(&mut self, entry: ChangeEntry) -> u64 {
-        self.entries.push(entry);
+        self.push_entry(entry);
         self.entries.len() as u64
     }
 
@@ -503,8 +559,11 @@ impl ChangeLog {
     pub fn is_suppressed(&self, id: u64) -> bool {
         self.entries
             .iter()
+            .enumerate()
             .rev()
-            .find_map(|e| match e.kind.as_str() {
+            // A suppression that was itself rolled back no longer applies.
+            .filter(|(i, _)| !self.is_rolled_back(*i as u64 + 1))
+            .find_map(|(_, e)| match e.kind.as_str() {
                 "suppression" if e.suppresses == Some(id) => Some(true),
                 "restoration" if e.restores == Some(id) => Some(false),
                 _ => None,
@@ -532,7 +591,9 @@ impl ChangeLog {
             return Vec::new();
         };
         (1..=self.entries.len() as u64)
-            .filter(|&other| other != id && !self.is_suppressed(other))
+            .filter(|&other| {
+                other != id && !self.is_suppressed(other) && !self.is_rolled_back(other)
+            })
             .filter(|&other| {
                 self.effective_patch_referenced(other).as_deref() == Some(created.as_str())
             })
@@ -546,7 +607,10 @@ impl ChangeLog {
     /// field to its original value when the suppressed change was its only edit.
     pub fn rebuild_full(&self) -> BTreeMap<String, String> {
         let mut map = BTreeMap::new();
-        for entry in self.entries.iter().filter(|e| e.is_suppressible()) {
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if !entry.is_suppressible() || self.is_rolled_back(idx as u64 + 1) {
+                continue;
+            }
             if let (Some(field), Some(old_value)) = (&entry.field, &entry.old_value) {
                 map.entry(field.clone())
                     .or_insert_with(|| old_value.clone());
@@ -554,7 +618,7 @@ impl ChangeLog {
         }
         for (idx, entry) in self.entries.iter().enumerate() {
             let id = idx as u64 + 1;
-            if !entry.is_suppressible() || self.is_suppressed(id) {
+            if !entry.is_suppressible() || self.is_suppressed(id) || self.is_rolled_back(id) {
                 continue;
             }
             if let (Some(field), Some(new_value)) = (&entry.field, &entry.new_value) {
@@ -568,7 +632,7 @@ impl ChangeLog {
     /// another live change depends on it, in which case this names the dependency and leaves
     /// the log untouched (TOR-06-iTPXv3J / TOR-06-XJQfbcf).
     pub fn suppress(&mut self, id: u64) -> Result<SuppressOutcome, DependencyConflict> {
-        let dependents = self.dependents_of(id);
+        let dependents = self.dependents_closure(id);
         if !dependents.is_empty() {
             return Err(DependencyConflict {
                 suppressed_id: id,
@@ -584,8 +648,28 @@ impl ChangeLog {
     /// then `id` is suppressed (TOR-06-yOALijI).
     pub fn resolve_and_suppress(&mut self, id: u64) -> SuppressOutcome {
         let before = self.rebuild_full();
+        // Epic czhzI0d: every change that depends on `id` goes with it — a project edit (a patch
+        // on a geometry import, a mesh setting on a box) is suppressed too, each as its own
+        // entry so the table names it; a Case Setup edit on a patch only has its reference
+        // cleared, as before. The caller names each in its dialog.
+        let closure = self.dependents_closure(id);
+        for &dependent in closure.iter().rev() {
+            let is_project_edit = self
+                .entry(dependent)
+                .is_some_and(|e| e.kind == PROJECT_EDIT_KIND);
+            if is_project_edit {
+                self.push_suppression_entry(dependent, &before);
+            }
+        }
         for dependent in self.dependents_of(id) {
-            self.entries.push(ChangeEntry {
+            if self.is_suppressed(dependent)
+                || self
+                    .entry(dependent)
+                    .is_some_and(|e| e.kind == PROJECT_EDIT_KIND)
+            {
+                continue;
+            }
+            self.push_entry(ChangeEntry {
                 timestamp: now_rfc3339(),
                 kind: "dependency_resolution".to_string(),
                 description: format!(
@@ -610,7 +694,7 @@ impl ChangeLog {
             .entry(id)
             .and_then(|e| e.field.clone())
             .unwrap_or_else(|| format!("change #{id}"));
-        self.entries.push(ChangeEntry {
+        self.push_entry(ChangeEntry {
             timestamp: now_rfc3339(),
             kind: "suppression".to_string(),
             description: format!("Suppression of change #{id}"),
@@ -635,7 +719,7 @@ impl ChangeLog {
             .entry(id)
             .and_then(|e| e.field.clone())
             .unwrap_or_else(|| format!("change #{id}"));
-        self.entries.push(ChangeEntry {
+        self.push_entry(ChangeEntry {
             timestamp: now_rfc3339(),
             kind: "restoration".to_string(),
             description: format!("Restoration of change #{id}"),

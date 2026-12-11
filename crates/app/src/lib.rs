@@ -1,4 +1,5 @@
 pub mod case_files;
+pub mod case_snapshots;
 pub mod cli;
 pub mod gui;
 pub mod logging;

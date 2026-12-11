@@ -9,4 +9,5 @@ pub mod atomic_write;
 pub mod autosave;
 pub mod lock;
 pub mod run_lock;
+pub mod snapshots;
 pub mod undo;
