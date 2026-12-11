@@ -22,6 +22,7 @@ use post_processing::forces_reader::{ForceBreakdown, ForceBreakdownState};
 use post_processing::poly_mesh::PolyMesh;
 use post_processing::report::{self, ReportContent};
 use run_control::history::{RunHistory, RunStatusRecord};
+use run_control::session::{RunSession, RunStatus};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -33,6 +34,11 @@ pub const GO_TO_RUN_LINK: &str = "Go to Run & Monitor";
 pub const LOADING_TEXT: &str = "Loading fields…";
 pub const CANCEL_LABEL: &str = "Cancel";
 pub const RETRY_LABEL: &str = "Retry";
+/// RUN-02 "post only": the error banner's action when the results are only in the processor
+/// folders of a parallel run — it reconstructs them (`RunSession::reconstruct_only`).
+pub const RECONSTRUCT_LABEL: &str = "Reconstruct results";
+/// RUN-02: the Loading state's text while the post-only reconstruct runs.
+pub const RECONSTRUCTING_TEXT: &str = "Reconstructing the final time of the parallel results…";
 pub const ADD_CUT_PLANE_LABEL: &str = "Add Cut Plane";
 pub const EXPORT_REPORT_LABEL: &str = "Export Report…";
 /// Keyboard & focus: the keyboard alternative to clicking a point in the viewport.
@@ -256,6 +262,9 @@ pub struct PostProcessing {
     pub report_banner: Option<ErrorBanner>,
     job: Option<LoadJob>,
     pub loader: CaseLoader,
+    /// RUN-02 "post only": the reconstruct started from the banner's "Reconstruct results",
+    /// with when it started (for the Loading state's elapsed time and Cancel).
+    reconstruct: Option<(RunSession, Instant)>,
 
     /// TOR-07-6iiNBJ9: the credibility record attached from History & Trust (S-06) with
     /// "Attach to Report", as report lines. Shown in the Report Preview and written into the
@@ -295,6 +304,7 @@ impl Default for PostProcessing {
             report_banner: None,
             job: None,
             loader: Arc::new(case_loader::load_case),
+            reconstruct: None,
 
             attached_credibility: None,
         }
@@ -304,6 +314,10 @@ impl Default for PostProcessing {
 /// TOR-05-NdYX1ws: each way a case can fail to load, named with its own fix. Issue #151: a
 /// problem with one file names that file relative to the case, never an absolute path.
 pub fn load_error_banner(error: CaseLoadError) -> ErrorBanner {
+    let error_kind = match error {
+        CaseLoadError::DecomposedOnly => ErrorKind::DecomposedOnly,
+        _ => ErrorKind::Other,
+    };
     let (problem, next_action): (String, &str) = match error {
         CaseLoadError::NoResults => (
             "Could not read the result fields: the case has no result time directory (only \
@@ -315,7 +329,8 @@ pub fn load_error_banner(error: CaseLoadError) -> ErrorBanner {
             "Could not read the result fields: the results are only in the processor* \
              directories of a parallel run."
                 .into(),
-            "Run reconstructPar in the case folder, then retry.",
+            "Click Reconstruct results to bring the final time into the case folder; the \
+             results then load.",
         ),
         CaseLoadError::MeshMissing => (
             "Could not read the mesh: the case has no constant/polyMesh.".into(),
@@ -369,7 +384,18 @@ pub fn load_error_banner(error: CaseLoadError) -> ErrorBanner {
             "Click Retry to load them again.",
         ),
     };
-    ErrorBanner::new(problem, next_action, RETRY_LABEL)
+    let action = if matches!(error_kind, ErrorKind::DecomposedOnly) {
+        RECONSTRUCT_LABEL
+    } else {
+        RETRY_LABEL
+    };
+    ErrorBanner::new(problem, next_action, action)
+}
+
+/// Which banner action a load error gets (RUN-02: only DecomposedOnly reconstructs).
+enum ErrorKind {
+    DecomposedOnly,
+    Other,
 }
 
 /// A value for display: at most 3 decimals, trailing zeros trimmed (`-142.3`, `100.825`, `0`).
@@ -582,6 +608,14 @@ impl PostProcessing {
 
     /// UX Baseline "Progress feedback": Cancel on a load that has run 10 s or more.
     pub fn cancel_loading(&mut self) {
+        // RUN-02: Cancel on a post-only reconstruct stops reconstructPar; `poll_reconstruct`
+        // shows it as cancelled once the process has ended.
+        if let Some((session, _)) = &mut self.reconstruct {
+            if let Err(e) = session.cancel() {
+                tracing::warn!("post-processing: could not stop the reconstruct: {e}");
+            }
+            return;
+        }
         if self.job.is_none() {
             return;
         }
@@ -591,11 +625,91 @@ impl PostProcessing {
         self.state = ScreenState::Error;
     }
 
-    /// How long the current load has been running at `now`.
+    /// How long the current load (or post-only reconstruct) has been running at `now`.
     pub fn loading_elapsed(&self, now: Instant) -> Option<Duration> {
         self.job
             .as_ref()
-            .map(|j| now.saturating_duration_since(j.started_at))
+            .map(|j| j.started_at)
+            .or(self.reconstruct.as_ref().map(|(_, at)| *at))
+            .map(|at| now.saturating_duration_since(at))
+    }
+
+    /// RUN-02: whether the error banner's action reconstructs the results rather than retrying.
+    pub fn wants_reconstruct(&self) -> bool {
+        self.error
+            .as_ref()
+            .is_some_and(|b| b.action_label == RECONSTRUCT_LABEL)
+    }
+
+    /// RUN-02 "post only": takes over the reconstruct the app started for this case (or the
+    /// reason it could not start, shown as the error with "Reconstruct results" to try again).
+    /// The screen is Loading until `poll_reconstruct` sees it end.
+    pub fn start_reconstruct(&mut self, started: Result<RunSession, String>, now: Instant) {
+        self.cancel_job();
+        match started {
+            Ok(session) => {
+                tracing::info!("post-processing: reconstructing the parallel results");
+                self.reconstruct = Some((session, now));
+                self.error = None;
+                self.state = ScreenState::Loading;
+            }
+            Err(reason) => {
+                self.error = Some(ErrorBanner::new(
+                    format!("Could not reconstruct the results: {reason}"),
+                    "Fix that, then click Reconstruct results again.",
+                    RECONSTRUCT_LABEL,
+                ));
+                self.state = ScreenState::Error;
+            }
+        }
+    }
+
+    /// Whether a post-only reconstruct is running (the Loading state shows its text).
+    pub fn is_reconstructing(&self) -> bool {
+        self.reconstruct.is_some()
+    }
+
+    /// RUN-02: called every frame: polls the post-only reconstruct; once it has finished the
+    /// case is loaded again, and a failed or stopped reconstruct is shown with the reason and
+    /// "Reconstruct results" to try again.
+    pub fn poll_reconstruct(&mut self, now: Instant) {
+        let Some((session, _)) = &mut self.reconstruct else {
+            return;
+        };
+        if session.status == RunStatus::Running {
+            session.poll();
+        }
+        if session.status == RunStatus::Running {
+            return;
+        }
+        let (session, _) = self.reconstruct.take().expect("checked above");
+        match session.status {
+            RunStatus::Finished | RunStatus::Converged => self.retry(now),
+            RunStatus::Stopped => {
+                self.error = Some(ErrorBanner::new(
+                    "Reconstructing the results was cancelled; the case folder holds no \
+                     half-written time.",
+                    "Click Reconstruct results to start it again.",
+                    RECONSTRUCT_LABEL,
+                ));
+                self.state = ScreenState::Error;
+            }
+            _ => {
+                let why = session
+                    .failure
+                    .as_ref()
+                    .map(|f| f.to_string())
+                    .unwrap_or_else(|| "reconstructPar did not finish".to_string());
+                tracing::warn!("post-processing: reconstruct failed: {why}");
+                self.error = Some(ErrorBanner::new(
+                    format!("Could not reconstruct the results: {why}."),
+                    "Check that the processor folders are complete (see the log on Run & \
+                     Monitor), then click Reconstruct results again.",
+                    RECONSTRUCT_LABEL,
+                ));
+                self.state = ScreenState::Error;
+            }
+        }
     }
 
     fn apply(&mut self, result: Result<LoadedCase, CaseLoadError>) {
@@ -1211,7 +1325,11 @@ impl PostProcessing {
         let elapsed = self.loading_elapsed(now).unwrap_or_default();
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.label(LOADING_TEXT);
+            ui.label(if self.is_reconstructing() {
+                RECONSTRUCTING_TEXT
+            } else {
+                LOADING_TEXT
+            });
         });
         ui.label(format!("Elapsed: {} s", elapsed.as_secs()));
         elapsed >= CANCEL_AFTER && ui.button(CANCEL_LABEL).clicked()
@@ -2418,8 +2536,93 @@ mod tests {
         assert_eq!(
             screen.error.as_ref().unwrap().display_text(),
             "Could not read the result fields: the results are only in the processor* \
-             directories of a parallel run. Run reconstructPar in the case folder, then retry."
+             directories of a parallel run. Click Reconstruct results to bring the final time \
+             into the case folder; the results then load."
         );
+        assert_eq!(
+            screen.error.as_ref().unwrap().action_label,
+            RECONSTRUCT_LABEL
+        );
+        assert!(screen.wants_reconstruct());
+        let _ = std::fs::remove_dir_all(&case_dir);
+    }
+
+    /// RUN-02 "post only" — Given a parallel run whose results are only in its processor
+    /// folders, When the user clicks "Reconstruct results", Then only reconstructPar runs (no
+    /// mesher, no solver), the screen shows its progress, and the reconstructed case loads; a
+    /// failing reconstruct is named with "Reconstruct results" to try again.
+    #[test]
+    fn test_run_02_reconstruct_results_runs_reconstruct_only_and_loads_the_case() {
+        use stub_backend::StubBackend;
+        let installation = wsl2_bridge::OpenFoamInstallation::new(
+            "Ubuntu",
+            "/opt/openfoam11",
+            wsl2_bridge::OpenFoamVersion::V11,
+        );
+        let case_dir = unique_dir("post-only");
+        write_poly_mesh(&case_dir);
+        write_fields(&case_dir.join("processor0").join("1000"));
+        write_fields(&case_dir.join("processor1").join("1000"));
+        let mut screen = PostProcessing::default();
+        screen.open_now(&case_dir, "plane.stl");
+        assert!(screen.wants_reconstruct());
+
+        // A failing reconstruct is named, and offers Reconstruct results again.
+        let failing = StubBackend::new().with_delay_polls(1).with_exit_code(1);
+        screen.start_reconstruct(
+            RunSession::reconstruct_only(&installation, &case_dir, Box::new(failing))
+                .map_err(|e| format!("{e:?}")),
+            Instant::now(),
+        );
+        assert_eq!(screen.state, ScreenState::Loading);
+        assert!(screen.is_reconstructing());
+        for _ in 0..10 {
+            screen.poll_reconstruct(Instant::now());
+        }
+        assert_eq!(screen.state, ScreenState::Error);
+        let shown = screen.error.as_ref().unwrap().display_text();
+        assert!(
+            shown.starts_with(
+                "Could not reconstruct the results: reconstructPar exited with code 1."
+            ),
+            "{shown}"
+        );
+        assert!(screen.wants_reconstruct());
+
+        // A reconstruct that succeeds (its time folder is at the case root once it exits 0)
+        // loads the case.
+        let backend = StubBackend::new().with_delay_polls(2).with_exit_code(0);
+        let obs = backend.observations();
+        screen.start_reconstruct(
+            RunSession::reconstruct_only(&installation, &case_dir, Box::new(backend))
+                .map_err(|e| format!("{e:?}")),
+            Instant::now(),
+        );
+        write_fields(&case_dir.join("1000"));
+        for _ in 0..10 {
+            screen.poll_reconstruct(Instant::now());
+        }
+        assert!(!screen.is_reconstructing());
+        screen.wait_for_load();
+        assert_eq!(screen.state, ScreenState::Populated, "{:?}", screen.error);
+        let launched: Vec<String> = obs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|o| o.launched.clone())
+            .collect();
+        assert_eq!(launched, ["reconstructPar"]);
+
+        // Refused before anything starts: the reason is shown with Reconstruct results.
+        screen.start_reconstruct(Err("no usable installation.".to_string()), Instant::now());
+        assert_eq!(screen.state, ScreenState::Error);
+        assert!(screen
+            .error
+            .as_ref()
+            .unwrap()
+            .display_text()
+            .starts_with("Could not reconstruct the results: no usable installation."));
+        assert!(screen.wants_reconstruct());
         let _ = std::fs::remove_dir_all(&case_dir);
     }
 

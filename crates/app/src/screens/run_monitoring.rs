@@ -262,7 +262,7 @@ fn next_run_id() -> String {
 }
 
 /// TOR-04-g5MAzhl: the banner for a run that could not start at all.
-fn start_failure_banner(error: BackendError) -> ErrorBanner {
+pub fn start_failure_banner(error: BackendError) -> ErrorBanner {
     match error {
         BackendError::Unreachable { distribution } => ErrorBanner::new(
             format!(
