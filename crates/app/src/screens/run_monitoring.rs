@@ -1013,13 +1013,25 @@ impl RunMonitoring {
         }
         let plotted = self.plotted_residual_fields();
         let series = self.residual_series.borrow();
+        // MON-02: logarithmic residual axis (log10 drawn, real values labelled).
         egui_plot::Plot::new("residual_plot")
             .height(220.0)
-            .y_axis_label("Residual")
+            .y_axis_label("Residual (log scale)")
             .x_axis_label("Iteration")
+            .y_grid_spacer(|input| {
+                crate::screens::plot_series::log_decade_marks(input.bounds.0, input.bounds.1)
+            })
+            .y_axis_formatter(|mark, _range| {
+                crate::screens::plot_series::log_tick_label(mark.value)
+            })
+            .label_formatter(|name, point| {
+                crate::screens::plot_series::residual_cursor_label(name, point.x, point.y)
+            })
             .show(ui, |plot_ui| {
                 for field in &plotted {
-                    let points = egui_plot::PlotPoints::from(series.plotted(field).to_vec());
+                    let points = egui_plot::PlotPoints::from(
+                        crate::screens::plot_series::to_log10(series.plotted(field)),
+                    );
                     plot_ui.line(egui_plot::Line::new(points).name(field));
                 }
             });
