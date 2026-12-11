@@ -797,6 +797,8 @@ impl RunSession {
         if let Some(reason) = wsl2_bridge::unconfirmed_refusal(case_dir) {
             return Err(BackendError::ProcessError(reason));
         }
+        // Before anything runs: the coefficient files an earlier run left behind.
+        let force_coeffs_tail = ForceCoeffsTail::ignoring_existing(case_dir);
         let num_cores = num_cores.max(1);
         let distribution = installation.distribution.as_str();
         let solver = installation.version.solver_command();
@@ -910,7 +912,7 @@ impl RunSession {
             accumulator: ResidualAccumulator::default(),
             samples: Vec::new(),
             force_coeff_samples: Vec::new(),
-            force_coeffs_tail: ForceCoeffsTail::default(),
+            force_coeffs_tail,
             log_text,
             status: RunStatus::Running,
             failure: None,
