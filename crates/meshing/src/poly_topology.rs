@@ -74,7 +74,15 @@ impl PolyTopology {
         if self.neighbour.len() > self.faces.len() {
             return Err("constant/polyMesh/neighbour has more entries than faces".to_string());
         }
-        if self.faces.iter().flatten().any(|&p| p >= self.points.len()) {
+        let point_count = self.points.len();
+        let bad_point = |face: &Vec<usize>| face.iter().any(|&p| p >= point_count);
+        let any_bad_point = if parallel::worth_parallel(self.faces.len()) {
+            use parallel::prelude::*;
+            parallel::install(|| self.faces.par_iter().any(bad_point))
+        } else {
+            self.faces.iter().any(bad_point)
+        };
+        if any_bad_point {
             return Err("constant/polyMesh/faces names a point that does not exist".to_string());
         }
         // A cell owns at least one face, so a cell index at or above the face count is corrupt;
@@ -120,13 +128,32 @@ impl PolyTopology {
 
     /// Every face bounding at least one of `cells`, sorted.
     pub fn faces_of_cells(&self, cells: &[usize]) -> Vec<usize> {
-        let wanted: BTreeSet<usize> = cells.iter().copied().collect();
-        (0..self.faces.len())
-            .filter(|&f| {
-                wanted.contains(&self.owner[f])
-                    || self.neighbour.get(f).is_some_and(|n| wanted.contains(n))
+        use parallel::prelude::*;
+        // `load` guarantees every owner/neighbour is below the face count, so a cell at or
+        // above it bounds no face and a bitmap of that size covers every lookup.
+        let mut wanted = vec![false; self.faces.len()];
+        for &c in cells {
+            if let Some(slot) = wanted.get_mut(c) {
+                *slot = true;
+            }
+        }
+        let bounds = |f: usize| {
+            wanted.get(self.owner[f]).copied().unwrap_or(false)
+                || self
+                    .neighbour
+                    .get(f)
+                    .is_some_and(|n| wanted.get(*n).copied().unwrap_or(false))
+        };
+        if parallel::worth_parallel(self.faces.len()) {
+            parallel::install(|| {
+                (0..self.faces.len())
+                    .into_par_iter()
+                    .filter(|&f| bounds(f))
+                    .collect()
             })
-            .collect()
+        } else {
+            (0..self.faces.len()).filter(|&f| bounds(f)).collect()
+        }
     }
 
     /// The faces of exactly `cells`, fan-triangulated into a `TriangleMesh` the viewport draws
