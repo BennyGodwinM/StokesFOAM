@@ -276,7 +276,7 @@ pub fn ensure_resumable(case_dir: &Path) -> Result<(), String> {
         out.push_str("startFrom       latestTime;\n");
     }
     if out != text {
-        std::fs::write(&path, out).map_err(|e| {
+        write_control_dict(&path, &out).map_err(|e| {
             format!(
                 "the case's system/controlDict could not be updated to resume ({e}). Check \
                  the project folder is writable, then click Resume."
@@ -299,6 +299,14 @@ pub const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30)
 /// before it stops waiting and says the process may still be running.
 pub const FORCE_STOP_GRACE: std::time::Duration =
     std::time::Duration::from_secs(wsl2_bridge::KILL_CONFIRM_LIMIT.as_secs() + 2);
+
+/// Replaces `system/controlDict` in one step (temp file + rename). These rewrites happen while
+/// the solver is running and re-reading the file each time step (`runTimeModifiable`); a plain
+/// truncate-then-write lets it read an empty or half-written dictionary and stop with a FOAM
+/// FATAL IO ERROR at exactly the moment the run was asked to finish cleanly.
+fn write_control_dict(path: &Path, text: &str) -> std::io::Result<()> {
+    project_store::atomic_write::atomic_write(path, text.as_bytes())
+}
 
 fn is_stop_at_line(line: &str) -> bool {
     line.strip_prefix("stopAt")
@@ -331,7 +339,7 @@ pub fn set_stop_at(case_dir: &Path, value: Option<&str>) -> Result<Option<String
             out.push_str(&format!("stopAt          {value};\n"));
         }
     }
-    std::fs::write(&path, out)
+    write_control_dict(&path, &out)
         .map_err(|e| format!("system/controlDict could not be written ({e})"))?;
     Ok(original)
 }
@@ -354,7 +362,8 @@ fn restore_stop_at_line(case_dir: &Path, original: Option<String>) -> Result<(),
             out.push_str(line);
         }
     }
-    std::fs::write(&path, out).map_err(|e| format!("system/controlDict could not be written ({e})"))
+    write_control_dict(&path, &out)
+        .map_err(|e| format!("system/controlDict could not be written ({e})"))
 }
 
 /// Issue #84: the file in the case folder that names the final time a running reconstruct is
