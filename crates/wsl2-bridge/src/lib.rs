@@ -341,6 +341,29 @@ impl std::fmt::Display for WslPathError {
 /// started inside WSL then fails to find `/mnt/z/...` (its own error is shown). Telling the two
 /// apart needs the Windows drive-type API, which this pure function does not call; projects
 /// belong on a local drive.
+/// Calls `f` with each line of `reader` (without its `\n` / `\r\n`) until end of file or a read
+/// error. A line that is not valid UTF-8 — `wsl.exe` writes its own messages as UTF-16, and a
+/// localized one is not valid UTF-8 — is decoded lossily rather than ending the read: stopping
+/// there would lose every later line, including the pid marker `cancel` and `force_stop` need.
+fn for_each_line_lossy(mut reader: impl BufRead, mut f: impl FnMut(String)) {
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {
+                if buf.last() == Some(&b'\n') {
+                    buf.pop();
+                    if buf.last() == Some(&b'\r') {
+                        buf.pop();
+                    }
+                }
+                f(String::from_utf8_lossy(&buf).into_owned());
+            }
+        }
+    }
+}
+
 pub fn windows_to_wsl_path(path: &std::path::Path) -> Result<String, WslPathError> {
     let raw = path.to_string_lossy().into_owned(); // path-ok: parsed here; errors carry only the folder name
                                                    // Issue #151: a message names the folder, never the whole path.
@@ -351,7 +374,13 @@ pub fn windows_to_wsl_path(path: &std::path::Path) -> Result<String, WslPathErro
         .to_string();
     let mut s = raw.as_str();
     if let Some(rest) = s.strip_prefix(r"\\?\").or_else(|| s.strip_prefix("//?/")) {
-        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+        // Compare bytes, not a `str` slice: byte 4 can fall inside a non-ASCII first folder
+        // name (`\\?\D:\Études`), and slicing there would panic.
+        if rest
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case(br"UNC\"))
+        {
             return Err(WslPathError::NetworkPath(name));
         }
         s = rest;
@@ -744,15 +773,14 @@ impl Wsl2Bridge {
             let output = Arc::clone(&self.output);
             let linux_pid = Arc::clone(&self.linux_pid);
             std::thread::spawn(move || {
-                let reader = BufReader::new(pipe_reader);
-                for line in reader.lines().map_while(Result::ok) {
+                for_each_line_lossy(BufReader::new(pipe_reader), |line| {
                     // The wrapper's pid line is plumbing, not solver output.
                     if let Some(pid) = parse_pid_marker(&line) {
                         *linux_pid.lock().unwrap() = Some(pid);
-                        continue;
+                        return;
                     }
                     output.lock().unwrap().push_back(line);
-                }
+                });
             });
         }
 
@@ -1258,6 +1286,34 @@ mod tests {
             "/mnt/e/proj/case"
         );
         assert_eq!(windows_to_wsl_path(Path::new(r"C:\")).unwrap(), "/mnt/c");
+    }
+
+    /// An invalid UTF-8 line (a localized `wsl.exe` message) must not end the read: the lines
+    /// after it, such as the pid marker, still arrive.
+    #[test]
+    fn test_output_lines_continue_past_invalid_utf8() {
+        let bytes: &[u8] = b"first\r\n\xDC\x00berpr\xFCfung\nsecond\nlast-no-newline";
+        let mut got = Vec::new();
+        for_each_line_lossy(bytes, |line| got.push(line));
+        assert_eq!(got.len(), 4, "{got:?}");
+        assert_eq!(got[0], "first");
+        assert_eq!(got[2], "second");
+        assert_eq!(got[3], "last-no-newline");
+    }
+
+    /// A verbatim path whose first folder starts with a multi-byte character must translate,
+    /// not panic on a `str` slice that splits that character.
+    #[test]
+    fn test_windows_to_wsl_path_handles_non_ascii_after_verbatim_prefix() {
+        use std::path::Path;
+        assert_eq!(
+            windows_to_wsl_path(Path::new(r"\\?\D:\Études\case")).unwrap(),
+            "/mnt/d/Études/case"
+        );
+        assert_eq!(
+            windows_to_wsl_path(Path::new(r"\\?\C:\é")).unwrap(),
+            "/mnt/c/é"
+        );
     }
 
     /// TOR-02-yyvFKQN: paths WSL2 cannot reach by drive letter, or that carry shell

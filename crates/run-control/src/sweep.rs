@@ -386,10 +386,14 @@ pub fn generate_case_variants(
         ))
     };
     std::fs::create_dir_all(output_dir).map_err(io_error)?;
+    // The variants folder can sit inside the base case (a sweep file kept in the case folder
+    // with `base_case = "."`); copying the base case must then skip it, or every copy would
+    // copy the copies until the path is too long.
+    let skip = std::fs::canonicalize(output_dir).map_err(io_error)?;
     let mut variants = Vec::new();
     for (i, combination) in sweep.combinations.iter().enumerate() {
         let variant_dir = output_dir.join(format!("case-{:04}", i + 1));
-        copy_dir_recursive(&sweep.base_case, &variant_dir).map_err(io_error)?;
+        copy_dir_recursive(&sweep.base_case, &variant_dir, &skip).map_err(io_error)?;
         apply_combination(&variant_dir, combination)?;
         let params_json = serde_json::to_vec_pretty(combination)
             .map_err(|e| io_error(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
@@ -399,13 +403,17 @@ pub fn generate_case_variants(
     Ok(variants)
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+/// Copies `src` into `dst`, leaving out the folder `skip` (canonical) wherever it appears.
+fn copy_dir_recursive(src: &Path, dst: &Path, skip: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
         let dst_path = dst.join(entry.file_name());
         if entry.file_type()?.is_dir() {
-            copy_dir_recursive(&entry.path(), &dst_path)?;
+            if std::fs::canonicalize(entry.path()).is_ok_and(|p| p == skip) {
+                continue;
+            }
+            copy_dir_recursive(&entry.path(), &dst_path, skip)?;
         } else {
             std::fs::copy(entry.path(), dst_path)?;
         }
@@ -960,6 +968,31 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_dir_all(&output_dir);
+        let _ = std::fs::remove_dir_all(sweep_toml.parent().unwrap());
+    }
+
+    /// A variants folder inside the base case (sweep file kept in the case folder) is left out
+    /// of every copy — each variant is the base case alone, not the earlier variants too.
+    #[test]
+    fn test_variants_folder_inside_the_base_case_is_not_copied_into_itself() {
+        let base = base_case("base-nested");
+        let rows: Vec<String> = (1..=3).map(|i| format!("end_time = {}", i * 10)).collect();
+        let sweep_toml = write_sweep_file(&base, 1, &rows);
+        let sweep = parse_sweep_file(&sweep_toml).unwrap();
+        let output_dir = base.join("sweep-variants");
+
+        let variants = generate_case_variants(&sweep, &output_dir).unwrap();
+        assert_eq!(variants.len(), 3);
+        for variant in &variants {
+            assert!(variant.join("system/controlDict").exists());
+            assert!(
+                !variant.join("sweep-variants").exists(),
+                "{} holds a copy of the variants folder",
+                variant.display()
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_dir_all(sweep_toml.parent().unwrap());
     }
 

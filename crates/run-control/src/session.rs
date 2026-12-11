@@ -298,7 +298,7 @@ pub fn ensure_resumable(case_dir: &Path) -> Result<(), String> {
         out.push_str("startFrom       latestTime;\n");
     }
     if out != text {
-        std::fs::write(&path, out).map_err(|e| {
+        write_control_dict(&path, &out).map_err(|e| {
             format!(
                 "the case's system/controlDict could not be updated to resume ({e}). Check \
                  the project folder is writable, then click Resume."
@@ -321,6 +321,14 @@ pub const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30)
 /// before it stops waiting and says the process may still be running.
 pub const FORCE_STOP_GRACE: std::time::Duration =
     std::time::Duration::from_secs(wsl2_bridge::KILL_CONFIRM_LIMIT.as_secs() + 2);
+
+/// Replaces `system/controlDict` in one step (temp file + rename). These rewrites happen while
+/// the solver is running and re-reading the file each time step (`runTimeModifiable`); a plain
+/// truncate-then-write lets it read an empty or half-written dictionary and stop with a FOAM
+/// FATAL IO ERROR at exactly the moment the run was asked to finish cleanly.
+fn write_control_dict(path: &Path, text: &str) -> std::io::Result<()> {
+    project_store::atomic_write::atomic_write(path, text.as_bytes())
+}
 
 fn is_stop_at_line(line: &str) -> bool {
     line.strip_prefix("stopAt")
@@ -353,7 +361,7 @@ pub fn set_stop_at(case_dir: &Path, value: Option<&str>) -> Result<Option<String
             out.push_str(&format!("stopAt          {value};\n"));
         }
     }
-    std::fs::write(&path, out)
+    write_control_dict(&path, &out)
         .map_err(|e| format!("system/controlDict could not be written ({e})"))?;
     Ok(original)
 }
@@ -376,7 +384,8 @@ fn restore_stop_at_line(case_dir: &Path, original: Option<String>) -> Result<(),
             out.push_str(line);
         }
     }
-    std::fs::write(&path, out).map_err(|e| format!("system/controlDict could not be written ({e})"))
+    write_control_dict(&path, &out)
+        .map_err(|e| format!("system/controlDict could not be written ({e})"))
 }
 
 /// Issue #84: the file in the case folder that names the final time a running reconstruct is
@@ -837,6 +846,8 @@ impl RunSession {
         if let Some(reason) = wsl2_bridge::unconfirmed_refusal(case_dir) {
             return Err(BackendError::ProcessError(reason));
         }
+        // Before anything runs: the coefficient files an earlier run left behind.
+        let force_coeffs_tail = ForceCoeffsTail::ignoring_existing(case_dir);
         let num_cores = num_cores.max(1);
         let distribution = installation.distribution.as_str();
         let solver = installation.version.solver_command();
@@ -972,6 +983,7 @@ impl RunSession {
         session.recovering_times = recovering_times;
         session.archive_note = archive_note;
         session.log_text = log_text;
+        session.force_coeffs_tail = force_coeffs_tail;
         Ok(session)
     }
 
@@ -1261,6 +1273,10 @@ impl RunSession {
     /// that is stopped or fails never leaves a half-written root time folder that `-newTimes`
     /// would then skip on every later reconstruct (see `discard_incomplete_reconstruct`).
     fn start_reconstruct(&mut self) -> RunEvent {
+        // Issue #101: never start a reconstruct over a process that may still be writing.
+        if let Some(reason) = wsl2_bridge::unconfirmed_refusal(&self.case_dir) {
+            return self.fail(RunFailure::StartFailed(reason));
+        }
         if let Err(e) = begin_reconstruct_marker(&self.case_dir) {
             return self.fail(RunFailure::StartFailed(e));
         }
@@ -1856,6 +1872,13 @@ impl RunSession {
                 let _ = ensure_resumable(&self.case_dir);
                 self.status = RunStatus::Converged;
                 RunEvent::Converged
+            }
+            // The solver may still be running (its kill could not be confirmed): leave the case
+            // alone — no controlDict rewrite, no reconstruct reading what it may still be
+            // writing — and end as Stopped, with the unconfirmed-process note already set.
+            AfterStop::FinalWriteTimedOut if self.process_unconfirmed => {
+                self.status = RunStatus::Stopped;
+                RunEvent::Stopped
             }
             AfterStop::FinalWriteTimedOut => self.after_final_write(),
         }
@@ -2868,10 +2891,10 @@ mod tests {
         let backend = StubBackend::new()
             .with_output_per_poll(vec![lines(
                 "Time = 1
-smoothSolver:  Solving for Ux, Initial residual = 0.5, Final residual = 0.00005, No Iterations 3
-smoothSolver:  Solving for Uy, Initial residual = 0.5, Final residual = 0.00005, No Iterations 3
-smoothSolver:  Solving for Uz, Initial residual = 0.5, Final residual = 0.00005, No Iterations 3
-GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterations 5",
+smoothSolver:  Solving for Ux, Initial residual = 0.000005, Final residual = 0.0000005, No Iterations 3
+smoothSolver:  Solving for Uy, Initial residual = 0.000005, Final residual = 0.0000005, No Iterations 3
+smoothSolver:  Solving for Uz, Initial residual = 0.000005, Final residual = 0.0000005, No Iterations 3
+GAMG:  Solving for p, Initial residual = 0.00005, Final residual = 0.000005, No Iterations 5",
             )])
             .with_exit_code(0);
         let mut session = RunSession::start(&v2406(), &unique_dir("case"), Box::new(backend), 1)
@@ -3896,6 +3919,40 @@ GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterat
         assert!(control.contains("stopAt          endTime;\n"));
         assert!(control.contains("startFrom       latestTime;\n"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #101: when the solver that missed its final write cannot be confirmed ended after
+    /// the kill, the run ends Stopped (not Converged) and the case is left alone — controlDict is
+    /// not rewritten under a process that may still be reading it, and no reconstruct starts.
+    #[test]
+    fn test_final_write_timeout_with_an_unconfirmed_kill_leaves_the_case_alone() {
+        let dir = converging_case("monitored-timeout-unconfirmed");
+        let backend = StubBackend::new()
+            .with_keeps_running()
+            .with_force_stop_error();
+        let mut session =
+            RunSession::start(&v2406(), &dir, Box::new(backend), 1).expect("should start");
+        session.convergence_criterion = Some(cd_criterion());
+        session.final_write_timeout = std::time::Duration::ZERO;
+        session.stop_timeout = std::time::Duration::ZERO;
+        session.force_stop_grace = std::time::Duration::from_millis(30);
+
+        let mut polls = 0;
+        while session.status == RunStatus::Running {
+            session.poll();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            polls += 1;
+            assert!(polls < 2000, "never ended");
+        }
+        assert_eq!(session.status, RunStatus::Stopped);
+        assert!(session.process_unconfirmed);
+        let control = std::fs::read_to_string(dir.join("system/controlDict")).unwrap();
+        assert!(
+            control.contains("stopAt          writeNow;\n"),
+            "controlDict untouched after the unconfirmed kill: {control}"
+        );
+        session.acknowledge_process_gone();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

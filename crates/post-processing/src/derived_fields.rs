@@ -359,10 +359,11 @@ pub fn vorticity_magnitude(jacobian: [[f64; 3]; 3]) -> f64 {
 pub fn q_criterion(jacobian: [[f64; 3]; 3]) -> f64 {
     let mut s_norm_sq = 0.0;
     let mut omega_norm_sq = 0.0;
-    for i in 0..3 {
-        for j in 0..3 {
-            let s = 0.5 * (jacobian[i][j] + jacobian[j][i]);
-            let omega = 0.5 * (jacobian[i][j] - jacobian[j][i]);
+    for (i, row) in jacobian.iter().enumerate() {
+        for (j, &dij) in row.iter().enumerate() {
+            let dji = jacobian[j][i];
+            let s = 0.5 * (dij + dji);
+            let omega = 0.5 * (dij - dji);
             s_norm_sq += s * s;
             omega_norm_sq += omega * omega;
         }

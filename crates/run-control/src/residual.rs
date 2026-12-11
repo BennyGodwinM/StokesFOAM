@@ -1,23 +1,29 @@
 //! Parses `simpleFoam`'s per-iteration residual lines into samples, and checks convergence
-//! against the fixed criteria `case_writer::dict_writer` already writes into `fvSolution`
-//! (`p` 1e-3, `U` 1e-4). The line format recognized here — `Time = N` and
-//! `<solver>:  Solving for <field>, ... Final residual = <value>, ...` — is OpenFOAM's
+//! against the criteria `case_writer::dict_writer` writes into `fvSolution`'s `residualControl`
+//! (`p` 1e-4, `U` 1e-5, `k`/`epsilon`/`omega` 1e-5), on the same residual OpenFOAM tests them
+//! against: each field's *Initial* residual from its first solve in the iteration. (The Final
+//! residual is only the linear solver's exit tolerance — about `relTol` x Initial — so judging it
+//! would call a run converged ~10x too early.) The line format recognized here — `Time = N` and
+//! `<solver>:  Solving for <field>, Initial residual = <value>, ...` — is OpenFOAM's
 //! documented output shape, not validated against a real solver run in this session; that
 //! confirmation is the project's own nightly/weekly validation gate (mirrors
 //! `meshing::quality_parser`'s own disclaimer for `checkMesh` output).
 
 use std::collections::BTreeMap;
 
-/// `p`'s residualControl criterion (`fvSolution`'s `residualControl { p 1e-3; }`).
-pub const PRESSURE_CRITERION: f64 = 1e-3;
-/// Every `U{x,y,z}` field's residualControl criterion (`fvSolution`'s `residualControl { U 1e-4; }`).
-pub const VELOCITY_CRITERION: f64 = 1e-4;
+/// `p`'s residualControl criterion — the value written into `fvSolution`.
+pub const PRESSURE_CRITERION: f64 = case_writer::dict_writer::RESIDUAL_CONTROL_P;
+/// Every `U{x,y,z}` field's residualControl criterion — the value written into `fvSolution`.
+pub const VELOCITY_CRITERION: f64 = case_writer::dict_writer::RESIDUAL_CONTROL_U;
+/// `k`, `epsilon` and `omega`'s residualControl criterion — the value written into `fvSolution`.
+/// Checked only for the turbulence fields the solver actually solved (a laminar run has none).
+pub const TURBULENCE_CRITERION: f64 = case_writer::dict_writer::RESIDUAL_CONTROL_TURBULENCE;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ResidualSample {
     pub iteration: u32,
-    /// Field name (`Ux`, `Uy`, `Uz`, `p`, `k`, `epsilon`, ...) to its Final residual this
-    /// iteration.
+    /// Field name (`Ux`, `Uy`, `Uz`, `p`, `k`, `epsilon`, ...) to its Initial residual this
+    /// iteration (from the field's first solve, when it is solved more than once).
     pub fields: BTreeMap<String, f64>,
 }
 
@@ -61,7 +67,9 @@ impl ResidualAccumulator {
                     finished.push(sample);
                 }
             } else if let Some((field, residual)) = parse_residual_line(line) {
-                self.current_fields.insert(field, residual);
+                // A field solved more than once per iteration (pressure correctors) keeps its
+                // first solve's Initial residual — the one `residualControl` checks.
+                self.current_fields.entry(field).or_insert(residual);
             }
         }
         finished
@@ -108,13 +116,14 @@ fn parse_time_line(line: &str) -> Option<u32> {
     number.trim().parse().ok()
 }
 
-/// Matches `"<solver>:  Solving for <field>, Initial residual = X, Final residual = Y, ..."`.
+/// Matches `"<solver>:  Solving for <field>, Initial residual = X, Final residual = Y, ..."` and
+/// returns `X`.
 fn parse_residual_line(line: &str) -> Option<(String, f64)> {
     let after_for = line.split_once("Solving for ")?.1;
     let (field, rest) = after_for.split_once(',')?;
     let field = field.trim().to_string();
-    let after_final = rest.split_once("Final residual = ")?.1;
-    let value_text = after_final.split(',').next()?;
+    let after_initial = rest.split_once("Initial residual = ")?.1;
+    let value_text = after_initial.split(',').next()?;
     let value: f64 = value_text.trim().parse().ok()?;
     Some((field, value))
 }
@@ -135,7 +144,11 @@ pub fn is_converged(sample: &ResidualSample) -> bool {
         .fields
         .get("p")
         .is_some_and(|r| *r < PRESSURE_CRITERION);
-    velocity_ok && pressure_ok
+    let turbulence_ok = ["k", "epsilon", "omega"]
+        .iter()
+        .filter_map(|f| sample.fields.get(*f))
+        .all(|r| *r < TURBULENCE_CRITERION);
+    velocity_ok && pressure_ok && turbulence_ok
 }
 
 #[cfg(test)]
@@ -185,7 +198,7 @@ mod tests {
                 "{field}: {samples:?}"
             );
         }
-        assert_eq!(samples[0].fields["p"], 0.0644663);
+        assert_eq!(samples[0].fields["p"], 1.0);
         assert_eq!(parse_time_line("Time = 12s"), Some(12));
         assert_eq!(parse_time_line("Time = 12"), Some(12));
         assert_eq!(
@@ -208,16 +221,16 @@ mod tests {
             fields: fields.iter().map(|(f, r)| (f.to_string(), *r)).collect(),
         };
         assert!(is_converged(&sample(&[
-            ("Ux", 5e-5),
-            ("Uy", 5e-5),
-            ("p", 5e-4)
+            ("Ux", 5e-6),
+            ("Uy", 5e-6),
+            ("p", 5e-5)
         ])));
         assert!(!is_converged(&sample(&[
-            ("Ux", 5e-5),
-            ("Uy", 2e-4),
-            ("p", 5e-4)
+            ("Ux", 5e-6),
+            ("Uy", 2e-5),
+            ("p", 5e-5)
         ])));
-        assert!(!is_converged(&sample(&[("p", 5e-4)])));
+        assert!(!is_converged(&sample(&[("p", 5e-5)])));
     }
 
     /// TOR-04-alxx3vv: an iteration's sample is complete at its own `ExecutionTime =` line —
@@ -232,7 +245,7 @@ ExecutionTime = 0.12 s  ClockTime = 0 s",
         ));
         assert_eq!(finished.len(), 1);
         assert_eq!(finished[0].iteration, 1);
-        assert_eq!(finished[0].fields.get("Ux"), Some(&0.01));
+        assert_eq!(finished[0].fields.get("Ux"), Some(&0.5));
         assert!(
             acc.feed(&lines("Time = 2")).is_empty(),
             "iteration 1 already reported"
@@ -242,9 +255,9 @@ ExecutionTime = 0.12 s  ClockTime = 0 s",
     }
 
     /// Groups residual lines by iteration (a `Time = N` line starts the next one) and extracts
-    /// each field's Final residual.
+    /// each field's Initial residual.
     #[test]
-    fn test_parse_output_lines_groups_by_iteration_and_extracts_final_residuals() {
+    fn test_parse_output_lines_groups_by_iteration_and_extracts_initial_residuals() {
         let mut acc = ResidualAccumulator::default();
         let finished = acc.feed(&lines(
             "Time = 1
@@ -256,12 +269,12 @@ smoothSolver:  Solving for Ux, Initial residual = 0.01, Final residual = 0.0001,
 
         assert_eq!(finished.len(), 1, "the Time=2 line finalizes iteration 1");
         assert_eq!(finished[0].iteration, 1);
-        assert_eq!(finished[0].fields.get("Ux"), Some(&0.01));
-        assert_eq!(finished[0].fields.get("Uy"), Some(&0.02));
+        assert_eq!(finished[0].fields.get("Ux"), Some(&0.5));
+        assert_eq!(finished[0].fields.get("Uy"), Some(&0.5));
 
         let last = acc.finish().expect("iteration 2 is still open");
         assert_eq!(last.iteration, 2);
-        assert_eq!(last.fields.get("Ux"), Some(&0.0001));
+        assert_eq!(last.fields.get("Ux"), Some(&0.01));
     }
 
     /// TOR-04-TOXhzlQ: convergence requires every velocity component and pressure to be present
@@ -272,18 +285,50 @@ smoothSolver:  Solving for Ux, Initial residual = 0.01, Final residual = 0.0001,
             iteration: 10,
             fields: BTreeMap::new(),
         };
-        sample.fields.insert("p".to_string(), 0.0001);
+        sample.fields.insert("p".to_string(), 0.00005);
         assert!(
             !is_converged(&sample),
             "pressure alone, with no velocity yet, must not register as converged"
         );
 
-        sample.fields.insert("Ux".to_string(), 0.00005);
-        sample.fields.insert("Uy".to_string(), 0.00005);
-        sample.fields.insert("Uz".to_string(), 0.00005);
+        sample.fields.insert("Ux".to_string(), 0.000005);
+        sample.fields.insert("Uy".to_string(), 0.000005);
+        sample.fields.insert("Uz".to_string(), 0.000005);
         assert!(is_converged(&sample));
 
-        sample.fields.insert("Ux".to_string(), 0.01); // above 1e-4
+        sample.fields.insert("k".to_string(), 0.00002); // above 1e-5
+        assert!(
+            !is_converged(&sample),
+            "a solved turbulence field must meet its criterion"
+        );
+        sample.fields.insert("k".to_string(), 0.000005);
+        assert!(is_converged(&sample));
+
+        sample.fields.insert("Ux".to_string(), 0.00002); // above 1e-5
+        assert!(!is_converged(&sample));
+    }
+
+    /// The criteria are the ones `fvSolution` is written with, and they apply to the Initial
+    /// residual: an iteration whose Final residuals are tiny (the linear solver met its relTol)
+    /// but whose Initial residuals are not is not converged.
+    #[test]
+    fn test_convergence_uses_initial_residual_and_the_written_criteria() {
+        assert_eq!(PRESSURE_CRITERION, 1e-4);
+        assert_eq!(VELOCITY_CRITERION, 1e-5);
+        let mut acc = ResidualAccumulator::default();
+        acc.feed(&lines(
+            "Time = 1000
+smoothSolver:  Solving for Ux, Initial residual = 0.0009, Final residual = 0.00009, No Iterations 3
+smoothSolver:  Solving for Uy, Initial residual = 0.0009, Final residual = 0.00009, No Iterations 3
+GAMG:  Solving for p, Initial residual = 0.008, Final residual = 0.0008, No Iterations 5
+GAMG:  Solving for p, Initial residual = 0.00001, Final residual = 0.000001, No Iterations 5",
+        ));
+        let sample = acc.finish().expect("iteration 1000 is open");
+        assert_eq!(
+            sample.fields.get("p"),
+            Some(&0.008),
+            "a field solved twice keeps its first solve's Initial residual"
+        );
         assert!(!is_converged(&sample));
     }
 }

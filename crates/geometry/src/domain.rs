@@ -452,14 +452,13 @@ mod tests {
         let refinement = RefinementBox::around_mesh(&mesh);
 
         let expected_half_extents = [2.0f32, 1.0, 0.5];
-        for axis in 0..3 {
-            let diff = (refinement.half_extents[axis] - expected_half_extents[axis]).abs();
-            let tolerance = expected_half_extents[axis] * 0.01;
+        for (axis, &expected) in expected_half_extents.iter().enumerate() {
+            let got = refinement.half_extents[axis];
+            let diff = (got - expected).abs();
+            let tolerance = expected * 0.01;
             assert!(
                 diff <= tolerance,
-                "axis {axis}: half_extent {} not within 1% of expected {}",
-                refinement.half_extents[axis],
-                expected_half_extents[axis]
+                "axis {axis}: half_extent {got} not within 1% of expected {expected}"
             );
         }
     }

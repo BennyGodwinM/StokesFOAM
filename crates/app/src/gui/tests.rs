@@ -1147,8 +1147,8 @@ fn test_tor_08_yn7t1kz_save_close_reopen_has_zero_differences() {
     let backend = stub_backend::StubBackend::new()
         .with_output_per_poll(vec![
             "Time = 1\n\
-             smoothSolver:  Solving for Ux, Initial residual = 0.5, Final residual = 0.00005, No Iterations 3\n\
-             GAMG:  Solving for p, Initial residual = 0.5, Final residual = 0.0005, No Iterations 5"
+             smoothSolver:  Solving for Ux, Initial residual = 0.000005, Final residual = 0.0000005, No Iterations 3\n\
+             GAMG:  Solving for p, Initial residual = 0.00005, Final residual = 0.000005, No Iterations 5"
                 .lines()
                 .map(str::to_string)
                 .collect(),
@@ -2540,7 +2540,7 @@ use std::sync::{Arc, Mutex};
 use stub_backend::StubBackend;
 
 /// One solver iteration's output exactly as `simpleFoam` prints it, ending with OpenFOAM's
-/// end-of-iteration `ExecutionTime` line. `u`/`p` are the iteration's Final residuals.
+/// end-of-iteration `ExecutionTime` line. `u`/`p` are the iteration's Initial (and Final) residuals.
 fn iteration_lines(i: u32, u: f64, p: f64) -> Vec<String> {
     vec![
         format!("Time = {i}"),
@@ -2872,7 +2872,7 @@ fn test_tor_04_toxhzlq_converged_run_is_marked_and_opens_post_processing() {
         .with_output_per_poll(vec![
             iteration_lines(1, 0.5, 0.5),
             iteration_lines(2, 0.01, 0.05),
-            iteration_lines(3, 0.00005, 0.0005),
+            iteration_lines(3, 0.000005, 0.00005),
         ])
         .with_exit_code(0);
     queue_stub_backends(&mut app, vec![backend]);
@@ -10077,9 +10077,7 @@ fn test_issue_125_box_sizing_note_explains_a_zero_upstream_box() {
     assert_eq!(app.geometry.refinement_boxes.len(), 1);
     let (box_min, box_max) = app.geometry.refinement_boxes[0].bounds();
     let body = app.geometry.imported_mesh.as_ref().unwrap().bounding_box();
-    for axis in 0..3 {
-        assert_eq!(box_min[axis], body.min[axis], "min axis {axis}");
-    }
+    assert_eq!(box_min, body.min, "min corner");
     assert_eq!(box_max[1], body.max[1]);
     assert_eq!(box_max[2], body.max[2]);
 

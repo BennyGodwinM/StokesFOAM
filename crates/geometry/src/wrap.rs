@@ -647,7 +647,9 @@ pub fn wrap_surface_with_control(
             ])
         })
         .sum();
-    let estimated_voxels = (area / (h * h)).ceil() as u64 * voxels_per_cell;
+    // Saturating: a large part at a tiny typed resolution must be refused as too fine, not
+    // overflow (a panic in debug builds, a wrapped small count that passes in release).
+    let estimated_voxels = ((area / (h * h)).ceil() as u64).saturating_mul(voxels_per_cell);
     if estimated_voxels > MAX_CANDIDATE_VOXELS {
         return Err(WrapError::TooFine {
             candidate_voxels: estimated_voxels,
@@ -976,6 +978,17 @@ mod tests {
                 Err(WrapError::NonPositiveResolution)
             );
         }
+    }
+
+    /// A resolution far too fine for the part is refused as too fine — the voxel estimate
+    /// saturates instead of overflowing.
+    #[test]
+    fn test_wrap_refuses_an_absurdly_fine_resolution_without_overflow() {
+        let original = two_overlapping_parts_with_gaps();
+        assert!(matches!(
+            wrap_surface(&original, 1e-12),
+            Err(WrapError::TooFine { .. })
+        ));
     }
 
     /// Cancelling stops the wrap with `Cancelled` instead of a result.
