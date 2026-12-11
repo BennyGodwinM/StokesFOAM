@@ -66,6 +66,11 @@ hover or focus highlight is left in a picture.
 | `s04-run-{idle,running,converged,failed}` | Run & Monitor |
 | `s05-post-{empty,populated}` | Post-Processing |
 | `s06-history-{empty,populated,rollback-dialog,dependency-dialog}` | History & Trust |
+| `command-palette` (to capture) | The command palette (Ctrl+K) with a query typed |
+| `detached-window` (to capture) | A tool (Residuals) in a detached window beside the main window |
+| `workspace-layouts` (to capture) | View > Layouts…: the Workspace Layouts window with saved layouts |
+| `viewer-menus` (to capture) | The 3D viewer's toolbar with its View menu open |
+| `help-panel` (to capture) | The help panel (F1) open beside the Mesh screen |
 
 Each exists as `<name>-dark.png` and `<name>-light.png`. Close-ups, also in both themes:
 
