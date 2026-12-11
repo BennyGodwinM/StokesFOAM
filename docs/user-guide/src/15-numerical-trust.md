@@ -6,13 +6,13 @@ title: "Numerical Trust"
 
 ## What you will learn
 
-- The difference between verification and validation, and what each can and cannot show.
+- The difference between [verification]{.idx} and validation, and what each can and cannot show.
 - The sources of error in a CFD result, and which ones a mesh study measures.
-- What discretisation error is, how it scales with cell size, and how Richardson extrapolation estimates it.
-- How the application computes the observed order and the Grid Convergence Index (GCI), step by step, with a worked example.
+- What discretisation error is, how it scales with cell size, and how [Richardson]{.idx} extrapolation estimates it.
+- How the application computes the [observed order]{.idx} and the Grid Convergence Index (GCI), step by step, with a worked example.
 - The refinement-ratio requirements and the safety factors, and the tests that flag an unreliable study.
 - How to report a result with its numerical uncertainty.
-- What the credibility record contains, what "Not Done" means, and what an out-of-date mesh does to a result.
+- What the [credibility record]{.idx} contains, what "Not Done" means, and what an out-of-date mesh does to a result.
 
 ## Why a number needs more than a converged run
 
@@ -137,7 +137,7 @@ $F_s$ is the safety factor. The application uses $F_s=1.25$, the value for a thr
 
 The same formula on the coarser pair gives $\mathrm{GCI}_{32}$.
 
-**Step 7. Asymptotic check.** If the meshes are in the asymptotic range, where the leading error term dominates, then
+**Step 7. Asymptotic check.** If the meshes are in the [asymptotic range]{.idx}, where the leading error term dominates, then
 
 $$
 \frac{\mathrm{GCI}_{32}}{r_{21}^{\,p}\,\mathrm{GCI}_{21}}\approx1
@@ -321,7 +321,7 @@ The application keeps a **credibility record** for each run. It lists four items
 
 A study covers a run when it was made from that run. The reasons that the first item can give for Not Done include: "no completed convergence study for this case", "the latest convergence study of this case covers run 3, not this run", and an unbound legacy study. A study from last week on a mesh you have since changed does not count for today's run.
 
-The last two items refer to the built-in **reference library**, a set of cases with published answers that the application checks itself against. The ids and what each checks:
+The last two items refer to the built-in **[reference library]{.idx}**, a set of cases with published answers that the application checks itself against. The ids and what each checks:
 
 | Id | Checks | Tolerance |
 |---|---|---|
@@ -352,7 +352,7 @@ Chapter 16 describes this behaviour. It is the intended behaviour of the rollbac
 - Checks: monotonic sign ($s=+1$), asymptotic ratio within 0.10 of 1, a sensible order.
 - The application's refinement ratio is $\sqrt2$ or 2. The verdict compares the GCI in percent with your tolerance.
 - The credibility record always lists four items and gives a reason for each Not Done.
-- Report a coefficient with its GCI, the safety factor and the mesh size.
+- Report a coefficient with its GCI, the [safety factor]{.idx} and the mesh size.
 
 ## Check your understanding
 

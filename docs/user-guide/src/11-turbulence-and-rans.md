@@ -7,19 +7,19 @@ title: "Turbulence and RANS"
 ## What you will learn
 
 - Why turbulence cannot be solved directly for engineering problems and what Reynolds averaging trades away.
-- What the Reynolds stress is, and what the closure problem means.
-- How eddy viscosity turns the closure problem into transport equations, and how the k-epsilon and k-omega SST models differ.
-- Where Spalart–Allmaras fits, and why the application does not offer it.
+- What the [Reynolds stress]{.idx} is, and what the closure problem means.
+- How [eddy viscosity]{.idx} turns the closure problem into transport equations, and how the k-epsilon and k-omega SST models differ.
+- Where [Spalart–Allmaras]{.idx} fits, and why the application does not offer it.
 - What the law of the wall says, what $y^+$ measures, and which $y^+$ ranges suit which mesh.
-- How the application turns a turbulence intensity and a length scale into the inlet values of $k$, $\varepsilon$ and $\omega$, with a worked example.
+- How the application turns a [turbulence intensity]{.idx} and a length scale into the inlet values of $k$, $\varepsilon$ and $\omega$, with a worked example.
 - How to estimate the first cell height for a target $y^+$.
-- What LES and DES are, and why they are not in the current application.
+- What [LES]{.idx} and DES are, and why they are not in the current application.
 
 ## Why turbulence needs a model
 
 At high Reynolds number a flow does not stay smooth. Small disturbances grow, the flow breaks into eddies of many sizes, and velocity and pressure at a point fluctuate irregularly in time [@pope2000]. This is turbulence. It is three-dimensional and unsteady even when the average flow is two-dimensional and steady, and it mixes momentum far faster than molecular viscosity alone.
 
-The Navier–Stokes equations of Chapter 10 describe turbulence correctly. Solving them without modelling is called **direct numerical simulation** (DNS). The cost is the obstacle. The largest eddies are about the size of the body, $L$. The smallest are the Kolmogorov scale $\eta \sim L\,\mathrm{Re}^{-3/4}$. A mesh fine enough to resolve both needs of the order of $\mathrm{Re}^{9/4}$ cells in three dimensions, and the time step must resolve the fastest eddies, so the total work grows roughly as $\mathrm{Re}^{3}$. For a wing at $\mathrm{Re}=4\times10^5$ that is about $10^{17}$ cell-updates per unit of flow time. DNS is a research tool for $\mathrm{Re}$ in the thousands, such as the channel-flow database of Kim, Moin and Moser [@kim1987].
+The Navier–Stokes equations of Chapter 10 describe turbulence correctly. Solving them without modelling is called **[direct numerical simulation]{.idx}** (DNS). The cost is the obstacle. The largest eddies are about the size of the body, $L$. The smallest are the Kolmogorov scale $\eta \sim L\,\mathrm{Re}^{-3/4}$. A mesh fine enough to resolve both needs of the order of $\mathrm{Re}^{9/4}$ cells in three dimensions, and the time step must resolve the fastest eddies, so the total work grows roughly as $\mathrm{Re}^{3}$. For a wing at $\mathrm{Re}=4\times10^5$ that is about $10^{17}$ cell-updates per unit of flow time. DNS is a research tool for $\mathrm{Re}$ in the thousands, such as the channel-flow database of Kim, Moin and Moser [@kim1987].
 
 Engineering CFD therefore does not resolve turbulence. It models it. Reynolds-averaged Navier–Stokes (**RANS**) gives up the fluctuations altogether and solves for the mean flow. That is the approach in the application's current solver family.
 
@@ -122,7 +122,7 @@ No turbulence model is right everywhere. [@pope2000] puts it directly: the closu
 
 ## Near-wall turbulence and $y^+$
 
-Walls are where the largest gradients are, and where turbulence models are most strained. Moving from a wall into the flow, a turbulent boundary layer has three regions, set by the **friction velocity**
+Walls are where the largest gradients are, and where turbulence models are most strained. Moving from a wall into the flow, a turbulent boundary layer has three regions, set by the **[friction velocity]{.idx}**
 
 $$
 u_\tau = \sqrt{\frac{\tau_w}{\rho}}
@@ -155,7 +155,7 @@ $y^+$ is a local Reynolds number based on wall distance and friction velocity. E
 
 The mesh next to the wall can follow one of two strategies.
 
-**Wall-resolved.** Put the first cell centre at $y^+\approx1$ and enough layers (about 10 to 20) that the whole boundary layer, including the sublayer and the buffer layer, is resolved. The turbulence model integrates through the wall region. This is the approach for accurate drag, separation and heat transfer, and is far more expensive: cells at $y^+=1$ are very thin, and the aspect ratio of adjacent cells is high.
+**Wall-resolved.** Put the first cell centre at $y^+\approx1$ and enough layers (about 10 to 20) that the whole boundary layer, including the sublayer and the [buffer layer]{.idx}, is resolved. The turbulence model integrates through the wall region. This is the approach for accurate drag, separation and heat transfer, and is far more expensive: cells at $y^+=1$ are very thin, and the aspect ratio of adjacent cells is high.
 
 **Wall-function.** Put the first cell centre in the log layer, $y^+$ between 30 and 100 or so, and bridge the near-wall region with an algebraic formula. The solver takes the wall shear stress from the log law instead of resolving the sublayer. This is cheap and works well for attached flows. It is unreliable for separation, strong pressure gradients, and for any quantity that depends on the detail of the inner layer.
 
@@ -172,7 +172,7 @@ The mesh next to the wall can follow one of two strategies.
 The case writer sets wall functions for both turbulence models. On a wall patch it writes `nutkWallFunction` for $\nu_t$, `kqRWallFunction` for $k$, and `epsilonWallFunction` or `omegaWallFunction` for $\varepsilon$ or $\omega$. OpenFOAM's `nutkWallFunction` computes the wall eddy viscosity from $k$ near the wall. Where the dimensionless distance $y^*$ falls below the laminar-turbulent intersection of the log law (about 11), it sets the wall $\nu_t$ to zero, so the viscous stress alone acts. Above it, it uses the log law. The same case files therefore work at either strategy. A mesh with $y^+\approx 1$ gives a wall-resolved answer; a mesh with $y^+$ between 30 and 100 gives a conventional wall-function answer. A mesh with $y^+$ near 10 to 20 falls in the buffer layer, where neither treatment is reliable.
 
 ::: note
-This describes the OpenFOAM wall functions, not the application's own code. The application only writes the boundary-condition names; the solver does the rest. If you use the SST model with the first cell at $y^+\approx1$, the wall function reduces to the viscous-sublayer branch and the near-wall flow is resolved.
+This describes the OpenFOAM wall functions, not the application's own code. The application only writes the boundary-condition names; the solver does the rest. If you use the SST model with the first cell at $y^+\approx1$, the [wall function]{.idx} reduces to the viscous-sublayer branch and the near-wall flow is resolved.
 :::
 
 ### Estimating the first cell height
@@ -218,13 +218,13 @@ Chapter 12 shows how to turn a first-cell target into the layer settings the mes
 
 ### $y^+$ in post-processing
 
-When you view $y^+$ after a run, the application computes it from the velocity field, not from the solver's wall function. It takes the tangential velocity in the first cell, assumes a linear profile between the wall and the cell centre to get the wall shear stress $\tau_w = \nu\,|U_t|/d$ (kinematic, with $d$ the distance from the owner cell centre to the wall), and then $u_\tau=\sqrt{\tau_w}$ and $y^+ = d\,u_\tau/\nu$. If the first cell is in the viscous sublayer the assumption is accurate. If the first cell is in the log layer it underestimates the shear and so the $y^+$. The solver's own value, written by the wall function, can differ. When a result matters, use both as a cross-check, and treat a number close to the limits of Table @tbl:yplus-ranges as a warning.
+When you view $y^+$ after a run, the application computes it from the velocity field, not from the solver's wall function. It takes the tangential velocity in the first cell, assumes a linear profile between the wall and the cell centre to get the wall shear stress $\tau_w = \nu\,|U_t|/d$ (kinematic, with $d$ the distance from the owner cell centre to the wall), and then $u_\tau=\sqrt{\tau_w}$ and $y^+ = d\,u_\tau/\nu$. If the first cell is in the [viscous sublayer]{.idx} the assumption is accurate. If the first cell is in the log layer it underestimates the shear and so the $y^+$. The solver's own value, written by the wall function, can differ. When a result matters, use both as a cross-check, and treat a number close to the limits of Table @tbl:yplus-ranges as a warning.
 
 ## Inlet turbulence
 
 Both transported variables must be given a value at an inlet, and an initial value in the interior. The usual way is to estimate two physical quantities and derive the rest.
 
-**Turbulence intensity** $I$ is the ratio of the root-mean-square velocity fluctuation to the mean speed:
+**[Turbulence intensity]{.idx}** $I$ is the ratio of the root-mean-square velocity fluctuation to the mean speed:
 
 $$
 I = \frac{u'}{U}, \qquad u' = \sqrt{\tfrac23 k}

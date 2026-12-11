@@ -6,12 +6,12 @@ title: "Numerical Methods"
 
 ## What you will learn
 
-- How the finite-volume method turns a conservation law into algebraic equations on a mesh.
+- How the [finite-volume method]{.idx} turns a conservation law into algebraic equations on a mesh.
 - What the discretisation schemes in `fvSchemes` do, and what the application's first-order default costs.
-- How the SIMPLE algorithm solves a steady incompressible flow, and how PISO and PIMPLE differ.
-- What under-relaxation is, and why the application's relaxation factors for $p$ and $\mathbf{U}$ sum to 1.
+- How the [SIMPLE]{.idx} algorithm solves a steady incompressible flow, and how PISO and PIMPLE differ.
+- What [under-relaxation]{.idx} is, and why the application's relaxation factors for $p$ and $\mathbf{U}$ sum to 1.
 - What the linear solvers and their tolerances control.
-- What a residual is, which residual the application plots, and the two separate convergence tests that stop a run.
+- What a [residual]{.idx} is, which residual the application plots, and the two separate convergence tests that stop a run.
 - How a run is stopped on a monitored quantity, and what happens to the case files afterwards.
 - How parallel decomposition works.
 
@@ -66,11 +66,11 @@ OpenFOAM keeps the choice of each approximation in `system/fvSchemes`. The appli
 
 The key decision is how to find the convected face value $\phi_f$.
 
-**Upwind.** Take the value from the cell the flow comes from: $\phi_f=\phi_P$ if $F_f>0$, otherwise $\phi_N$. It is first-order accurate, bounded (no overshoot) and very stable. It adds **numerical diffusion**.
+**Upwind.** Take the value from the cell the flow comes from: $\phi_f=\phi_P$ if $F_f>0$, otherwise $\phi_N$. It is first-order accurate, bounded (no overshoot) and very stable. It adds **[numerical diffusion]{.idx}**.
 
 **Linear (central).** Take the average of the two cell values, weighted by distance. It is second-order accurate and unbounded. It can produce oscillations when convection dominates.
 
-**Limited and TVD schemes** (for example `limitedLinear`) blend the two, using linear where the field is smooth and upwind where it changes sharply.
+**Limited and TVD schemes** (for example `limitedLinear`) blend the two, using linear where the field is smooth and [upwind]{.idx} where it changes sharply.
 
 The prefix `bounded` removes a spurious source term, $\phi\,\nabla\cdot\mathbf{u}$, that appears in a steady equation if continuity is not yet satisfied. It helps convergence in the early iterations.
 
@@ -145,7 +145,7 @@ SIMPLE converges only if the changes made in each pass are limited, because the 
 
 ### SIMPLEC, PISO and PIMPLE
 
-- **SIMPLEC** modifies the correction with a consistent approximation, which permits larger relaxation factors [@vandoormaal1984].
+- **[SIMPLEC]{.idx}** modifies the correction with a consistent approximation, which permits larger relaxation factors [@vandoormaal1984].
 - **PISO** (Pressure-Implicit with Splitting of Operators) [@issa1986] is a transient algorithm. Each time step has one momentum predictor and two or more pressure corrections, with no iteration at the outer level. It needs small time steps (Courant number below 1).
 - **PIMPLE** merges the two: outer SIMPLE-like iterations inside each time step. It tolerates larger time steps.
 
@@ -188,7 +188,7 @@ Each equation produces a large sparse system $A\mathbf{x}=\mathbf{b}$ that must 
 
 : Linear solver settings. {#tbl:linear}
 
-**GAMG** is a geometric-algebraic multigrid solver. It solves on a hierarchy of coarser meshes to remove long-wavelength errors, which simple smoothing removes very slowly. It is the usual choice for the pressure Poisson equation, which is the most expensive part of an iteration. **smoothSolver** applies a smoother until a tolerance is met, which is enough for the momentum and turbulence systems, which are diagonally dominant.
+**[GAMG]{.idx}** is a geometric-algebraic multigrid solver. It solves on a hierarchy of coarser meshes to remove long-wavelength errors, which simple smoothing removes very slowly. It is the usual choice for the pressure Poisson equation, which is the most expensive part of an iteration. **smoothSolver** applies a smoother until a tolerance is met, which is enough for the momentum and turbulence systems, which are diagonally dominant.
 
 Two tolerances stop the linear solver. The solve stops when the residual falls below the **absolute tolerance**, or when it has fallen to a fraction of its initial value given by the **relative tolerance**, whichever comes first. A relative tolerance of 0.1 means each linear solve reduces the error by a factor of 10 only. That is deliberate. In a SIMPLE iteration the equation will change again in the next pass, so solving it accurately wastes effort. In a transient or a final polish a tighter value is used.
 
@@ -202,7 +202,7 @@ Each time OpenFOAM solves an equation it prints two numbers:
 Solving for Ux, Initial residual = 0.0123, Final residual = 0.00098, No Iterations 2
 ```
 
-The **initial residual** is the residual before the linear solver starts, using the fields from the end of the previous iteration. It measures how much the non-linear problem still has to change: it is what falls to zero as the iteration converges. The **final residual** is the residual after the linear solve. It measures only how accurately that one linear system was solved. With a relative tolerance of 0.1, the final residual is about a tenth of the initial residual and is not an independent measure of convergence.
+The **[initial residual]{.idx}** is the residual before the linear solver starts, using the fields from the end of the previous iteration. It measures how much the non-linear problem still has to change: it is what falls to zero as the iteration converges. The **final residual** is the residual after the linear solve. It measures only how accurately that one linear system was solved. With a relative tolerance of 0.1, the final residual is about a tenth of the initial residual and is not an independent measure of convergence.
 
 ### What the application plots
 
@@ -274,7 +274,7 @@ The sequence ensures that the stored fields are the ones the monitor judged, not
 
 ## Parallel decomposition
 
-A mesh of several million cells does not fit in the time budget of a single core. OpenFOAM parallelises by **domain decomposition**: it splits the mesh into subdomains, one per processor, and each process solves its own cells and exchanges values on the shared boundaries by MPI.
+A mesh of several million cells does not fit in the time budget of a single core. OpenFOAM parallelises by **[domain decomposition]{.idx}**: it splits the mesh into subdomains, one per processor, and each process solves its own cells and exchanges values on the shared boundaries by MPI.
 
 The application's sequence for a run on $N>1$ cores:
 

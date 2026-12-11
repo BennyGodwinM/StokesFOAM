@@ -22,7 +22,7 @@ $$
 + \underbrace{\int_{S_b} \boldsymbol{\tau}\cdot\mathbf{n}\,dA}_{\mathbf{F}_v}
 $$
 
-Here $\mathbf{n}$ is the unit normal pointing out of the body into the fluid, $p$ is the static pressure, and $\boldsymbol{\tau}$ is the stress tensor at the wall. In a RANS calculation $\boldsymbol{\tau}$ includes the modelled turbulent stress as well as the molecular stress [@white2011]. The term $\mathbf{F}_p$ is the **pressure force** (or form force) and $\mathbf{F}_v$ the **viscous force** (or friction force).
+Here $\mathbf{n}$ is the unit normal pointing out of the body into the fluid, $p$ is the static pressure, and $\boldsymbol{\tau}$ is the stress tensor at the wall. In a RANS calculation $\boldsymbol{\tau}$ includes the modelled turbulent stress as well as the molecular stress [@white2011]. The term $\mathbf{F}_p$ is the **[pressure force]{.idx}** (or form force) and $\mathbf{F}_v$ the **viscous force** (or friction force).
 
 OpenFOAM computes the integral as a sum over the boundary faces of each wall patch. Each face contributes its pressure times its area vector, and the wall shear stress times its area. The application reads and reports both parts separately.
 
@@ -42,11 +42,11 @@ $$
 \mathbf{M}_1 = \mathbf{M}_0 + (\mathbf{x}_0-\mathbf{x}_1)\times\mathbf{F}
 $$
 
-The pitching moment of an aircraft is usually taken about the quarter-chord point or the centre of gravity. For a car it is about a point on the ground between the axles. Choose the point that your reference data used. A coefficient without its moment centre cannot be compared with anything.
+The pitching moment of an aircraft is usually taken about the quarter-chord point or the centre of gravity. For a car it is about a point on the ground between the axles. Choose the point that your reference data used. A coefficient without its [moment centre]{.idx} cannot be compared with anything.
 
 ## Coefficients
 
-Force and moment scale with the speed, size and fluid density. Dividing by those leaves a **coefficient** that depends on the shape, the Reynolds number and the angle of attack and not on the units (Chapter 10, dimensional analysis). The scale for force is the dynamic pressure times an area.
+Force and moment scale with the speed, size and fluid density. Dividing by those leaves a **coefficient** that depends on the shape, the Reynolds number and the angle of attack and not on the units (Chapter 10, dimensional analysis). The scale for force is the [dynamic pressure]{.idx} times an area.
 
 **Dynamic pressure:**
 
@@ -64,7 +64,7 @@ C_D = \frac{\mathbf{F}\cdot\hat{\mathbf{d}}}{q\,A_\mathrm{ref}},
 C_L = \frac{\mathbf{F}\cdot\hat{\mathbf{l}}}{q\,A_\mathrm{ref}}
 $$
 
-where $\hat{\mathbf{d}}$ is the unit **drag direction**, $\hat{\mathbf{l}}$ the unit **lift direction**, and $A_\mathrm{ref}$ the **reference area**.
+where $\hat{\mathbf{d}}$ is the unit **drag direction**, $\hat{\mathbf{l}}$ the unit **lift direction**, and $A_\mathrm{ref}$ the **[reference area]{.idx}**.
 
 **Pitching-moment coefficient:**
 
@@ -74,7 +74,7 @@ C_m = \frac{\mathbf{M}\cdot\hat{\mathbf{p}}}{q\,A_\mathrm{ref}\,l_\mathrm{ref}},
 \hat{\mathbf{p}} = \frac{\hat{\mathbf{l}}\times\hat{\mathbf{d}}}{|\hat{\mathbf{l}}\times\hat{\mathbf{d}}|}
 $$
 
-where $l_\mathrm{ref}$ is the **reference length** and $\hat{\mathbf{p}}$ the **pitch axis**.
+where $l_\mathrm{ref}$ is the **[reference length]{.idx}** and $\hat{\mathbf{p}}$ the **pitch axis**.
 
 These are OpenFOAM's `forceCoeffs` definitions. The application does not recompute $C_D$, $C_L$ or $C_m$ from the forces. It writes the settings, OpenFOAM computes the coefficients, and the application reads them.
 
@@ -146,7 +146,7 @@ $$M_y = r_z F_x - r_x F_z = 0 - (-0.1)(10) = +1\ \mathrm{N\cdot m}$$
 
 Nose-up is positive. If your reference data use the opposite sign, which is common for ground vehicles, multiply by $-1$ when comparing.
 
-Drag acts along $\hat{\mathbf{d}}$. For a body in a freestream along $+x$, a positive $C_D$ means the body is pushed downstream. A negative $C_D$ would mean the body is pulled upstream and almost always indicates a sign or direction error. A **negative lift** on an inverted wing or on a race car is **downforce**: it has the same meaning in both and is not an error.
+Drag acts along $\hat{\mathbf{d}}$. For a body in a freestream along $+x$, a positive $C_D$ means the body is pushed downstream. A negative $C_D$ would mean the body is pulled upstream and almost always indicates a sign or direction error. A **negative lift** on an inverted wing or on a race car is **[downforce]{.idx}**: it has the same meaning in both and is not an error.
 
 ::: tip
 The inflow is fixed along $+x$, so the drag direction is $(1,0,0)$. If the flow meets your geometry at another angle, rotate the geometry. For an angle of attack $\alpha$, rotate the body about $y$ by $\alpha$ and keep the force axes in Table @tbl:axes.
@@ -210,7 +210,7 @@ Before you trust a coefficient, check it against something independent.
 
 ## Pressure coefficient
 
-The local analogue of a force coefficient is the **pressure coefficient**:
+The local analogue of a force coefficient is the **[pressure coefficient]{.idx}**:
 
 $$
 C_p = \frac{p-p_\infty}{q}

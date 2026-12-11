@@ -7,15 +7,15 @@ title: "Projects, History and Recovery"
 ## What you will learn
 
 - What a project folder contains, and why every file is plain text or an inspectable binary.
-- How autosave, file locks and crash-safe writes work, and what the application does after a crash.
+- How [autosave]{.idx}, file locks and crash-safe writes work, and what the application does after a crash.
 - What the change history records, and which kinds of entry exist.
-- How suppression removes one change without rewriting history, and how dependencies are found.
-- What a snapshot is, where snapshots are stored, and what they leave out.
-- How rollback and Undo rollback work, and how an interrupted rollback is recovered.
-- How the application marks a mesh and its results out of date.
+- How [suppression]{.idx} removes one change without rewriting history, and how dependencies are found.
+- What a [snapshot]{.idx} is, where snapshots are stored, and what they leave out.
+- How [rollback]{.idx} and Undo rollback work, and how an interrupted rollback is recovered.
+- How the application marks a mesh and its results [out of date]{.idx}.
 
 ::: warning
-**Status of this chapter.** The rollback and suppression engine, the snapshot store and the history requests are implemented. The screens that expose them, and the out-of-date marking on the Mesh, Run & Monitor and Post-Processing screens, are specified in the requirements for the rollback and suppression epic and are not yet built at the time of writing. The sections on rollback, suppression controls and out-of-date marks therefore describe **intended behaviour**. Where the text says "the History & Trust screen shows", read it as the specified behaviour. The crash recovery, autosave and change-history recording sections describe what the application does now.
+**Status of this chapter.** The rollback and suppression engine, the snapshot store and the history requests are implemented. The screens that expose them, and the out-of-date marking on the Mesh, Run & Monitor and Post-Processing screens, are specified in the requirements for the rollback and suppression epic and are not yet built at the time of writing. The sections on rollback, suppression controls and out-of-date marks therefore describe **intended behaviour**. Where the text says "the History & Trust screen shows", read it as the specified behaviour. The crash [recovery]{.idx}, autosave and change-history recording sections describe what the application does now.
 :::
 
 ## The project folder
@@ -116,7 +116,7 @@ Because the history is the project's record, it also stands for what you can cla
 
 **Suppression** removes one change from the case as if it had never been made, and keeps the record of it.
 
-The history is not rewritten. The application derives the suppressed state by **replay**: it takes the recorded changes in order, leaves out the suppressed ones, and rebuilds the case. This is why the log can stay append-only. A suppression is itself an entry (`suppression`), and a later `restoration` entry reverses it. The History & Trust screen shows the rebuilt case and a **diff** against the current case before you confirm.
+The history is not rewritten. The application derives the suppressed state by **[replay]{.idx}**: it takes the recorded changes in order, leaves out the suppressed ones, and rebuilds the case. This is why the log can stay append-only. A suppression is itself an entry (`suppression`), and a later `restoration` entry reverses it. The History & Trust screen shows the rebuilt case and a **diff** against the current case before you confirm.
 
 ### Dependencies
 
@@ -190,12 +190,12 @@ Snapshots survive a restart and a forced stop. They are written with the same cr
 
 ## Rollback
 
-**Rolling back** returns the case to the state it had after a chosen change. You click **Roll back to here** on that row.
+**[Rolling back]{.idx}** returns the case to the state it had after a chosen change. You click **Roll back to here** on that row.
 
 ### What happens
 
 1. The application checks that the rollback is allowed (below).
-2. It writes a **journal** recording the state before the rollback.
+2. It writes a **[journal]{.idx}** recording the state before the rollback.
 3. It restores the snapshot of the target change. The case then matches that snapshot. A state comparison, which compares the case with the snapshot field by field, must find **0 differences**.
 4. It appends a `rollback` entry, "Rolled back to change #N". The entry's snapshot is the target's. Its `before_snapshot` is the state that you left, which is kept.
 5. It clears the journal.

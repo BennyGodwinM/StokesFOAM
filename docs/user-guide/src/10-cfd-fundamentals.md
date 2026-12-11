@@ -6,10 +6,10 @@ title: "CFD Fundamentals"
 
 ## What you will learn
 
-- How a fluid is treated as a continuum, and which properties StokesFOAM asks you for.
-- The conservation laws behind every case you will run: mass, momentum, and the Navier–Stokes equations.
+- How a fluid is treated as a [continuum]{.idx}, and which properties StokesFOAM asks you for.
+- The conservation laws behind every case you will run: mass, momentum, and the [Navier–Stokes]{.idx} equations.
 - What the Stokes-flow limit is, why the project carries Stokes's name, and what the application actually solves.
-- How the Reynolds number sorts flows into regimes, and where steady RANS is appropriate.
+- How the [Reynolds number]{.idx} sorts flows into regimes, and where steady RANS is appropriate.
 - What incompressible means, and when that assumption stops being safe.
 - What each boundary-condition type means physically and which ones the application writes for each patch role.
 - How dimensional analysis lets you compare a model with a full-size body, and how the application handles units.
@@ -30,7 +30,7 @@ $$
 \tau = \mu \frac{\partial u}{\partial y}
 $$
 
-Air is about $1.8\times10^{-5}$ Pa·s; water about $1.0\times10^{-3}$ Pa·s ($2.1\times10^{-5}$ lbf·s/ft^2^). Honey and engine oil are orders of magnitude higher. Viscosity is the reason a fluid sticks to a wall (the no-slip condition) and the reason boundary layers exist at all.
+Air is about $1.8\times10^{-5}$ Pa·s; water about $1.0\times10^{-3}$ Pa·s ($2.1\times10^{-5}$ lbf·s/ft^2^). Honey and engine oil are orders of magnitude higher. Viscosity is the reason a fluid sticks to a wall (the [no-slip]{.idx} condition) and the reason boundary layers exist at all.
 
 **Kinematic viscosity**, $\nu = \mu/\rho$ [m^2^/s], is the ratio that actually appears in the equations of an incompressible flow. Air at 20 °C has $\nu \approx 1.5\times10^{-5}$ m^2^/s ($1.6\times10^{-4}$ ft^2^/s). That is the default the case wizard offers, taken from the property table in Çengel and Cimbala [@cengel2018]. Water at 20 °C is about $1.0\times10^{-6}$ m^2^/s, fifteen times smaller than air, even though water is 55 times more viscous in the dynamic sense. The difference matters: at the same speed and size, a water flow has a Reynolds number fifteen times larger.
 
@@ -42,7 +42,7 @@ A fluid is **Newtonian** when $\mu$ does not depend on the rate of shear. Air, w
 
 ## Conservation of mass and momentum
 
-Every CFD code solves statements of conservation. Pick a fixed region of space, the **control volume** $V$, bounded by a closed surface $S$ (@fig:control-volume). Whatever happens to mass, momentum or energy inside $V$ must be explained by what crosses $S$ and by what acts on the fluid inside.
+Every CFD code solves statements of conservation. Pick a fixed region of space, the **[control volume]{.idx}** $V$, bounded by a closed surface $S$ (@fig:control-volume). Whatever happens to mass, momentum or energy inside $V$ must be explained by what crosses $S$ and by what acts on the fluid inside.
 
 ![A control volume V bounded by surface S. Mass crosses the surface where the velocity has a component along the outward normal n.[^cv]](img/figures/control-volume.svg){#fig:control-volume width=80%}
 
@@ -98,7 +98,7 @@ $$
 
 Two simplifications are folded into this. The viscous term collapsed to $\nu\nabla^2\mathbf{u}$ because $\nabla\cdot\mathbf{u}=0$ and $\nu$ is constant. And gravity was dropped. In a constant-density fluid gravity is the gradient of a potential, so it can be absorbed into the pressure: the velocity field is unchanged and only the pressure field is shifted by the hydrostatic part. For external aerodynamics in air this is the standard treatment, and the pressure you read is the pressure relative to the undisturbed surroundings.
 
-Notice what has happened to pressure. In the compressible equations pressure is a thermodynamic variable tied to density. Here it has no thermodynamic meaning; it is whatever field makes the velocity divergence-free. That is why incompressible solvers have a pressure equation derived from continuity (Chapter 13), and why OpenFOAM's incompressible solvers carry the **kinematic pressure** $p/\rho$ in units of m^2^/s^2^. The application's Case Setup and its post-processing both use kinematic pressure. To get pascals, multiply by the density.
+Notice what has happened to pressure. In the compressible equations pressure is a thermodynamic variable tied to density. Here it has no thermodynamic meaning; it is whatever field makes the velocity divergence-free. That is why incompressible solvers have a pressure equation derived from continuity (Chapter 13), and why OpenFOAM's incompressible solvers carry the **[kinematic pressure]{.idx}** $p/\rho$ in units of m^2^/s^2^. The application's Case Setup and its post-processing both use kinematic pressure. To get pascals, multiply by the density.
 
 ### Steady state
 
@@ -122,7 +122,7 @@ $$
 \nabla p = \mu\,\nabla^{2}\mathbf{u}, \qquad \nabla\cdot\mathbf{u}=0
 $$
 
-These are the **Stokes equations**, and flows that obey them are **Stokes flow** or creeping flow [@happel1965]. They describe bacteria swimming, sediment settling in oil, and flow in microchannels. They have remarkable properties. They are linear, so solutions superpose. They are reversible: reverse the boundary motion and every fluid particle retraces its path exactly. And there is no wake. Flow past a sphere is fore-aft symmetric.
+These are the **[Stokes equations]{.idx}**, and flows that obey them are **Stokes flow** or creeping flow [@happel1965]. They describe bacteria swimming, sediment settling in oil, and flow in microchannels. They have remarkable properties. They are linear, so solutions superpose. They are reversible: reverse the boundary motion and every fluid particle retraces its path exactly. And there is no wake. Flow past a sphere is fore-aft symmetric.
 
 The best-known result is Stokes's drag on a sphere of radius $a$:
 
@@ -173,7 +173,7 @@ A car at 30 m/s with $L=4$ m has $\mathrm{Re}=8\times10^{6}$. An airliner wing a
 
 ## Incompressible versus compressible
 
-Density changes in a moving gas are governed by the Mach number, $\mathrm{Ma}=U/c$, where $c$ is the speed of sound (about 343 m/s in air at 20 °C). Pressure changes in a flow scale as $\rho U^2$, and the fractional density change as roughly $\mathrm{Ma}^2/2$ [@anderson2016]. At $\mathrm{Ma}=0.3$ that is 4.5 %; at $\mathrm{Ma}=0.1$ it is 0.5 %. The conventional rule is that a gas flow can be treated as incompressible below $\mathrm{Ma}\approx0.3$, which in air at sea level is about 100 m/s (225 mph).
+Density changes in a moving gas are governed by the [Mach number]{.idx}, $\mathrm{Ma}=U/c$, where $c$ is the speed of sound (about 343 m/s in air at 20 °C). Pressure changes in a flow scale as $\rho U^2$, and the fractional density change as roughly $\mathrm{Ma}^2/2$ [@anderson2016]. At $\mathrm{Ma}=0.3$ that is 4.5 %; at $\mathrm{Ma}=0.1$ it is 0.5 %. The conventional rule is that a gas flow can be treated as incompressible below $\mathrm{Ma}\approx0.3$, which in air at sea level is about 100 m/s (225 mph).
 
 | Medium | Typical limit for incompressible treatment |
 |---|---|
@@ -189,10 +189,10 @@ Check the Mach number before you trust a result. At 80 m/s (179 mph) in air, $\m
 
 ## Boundary conditions
 
-The Navier–Stokes equations describe how the flow behaves inside the domain. To select one solution from the infinite family the equations admit, you must say what happens at its edges. A **boundary condition** is that statement. The mathematics offers two basic forms, and a mixture of the two:
+The Navier–Stokes equations describe how the flow behaves inside the domain. To select one solution from the infinite family the equations admit, you must say what happens at its edges. A **[boundary condition]{.idx}** is that statement. The mathematics offers two basic forms, and a mixture of the two:
 
-- **Dirichlet** (fixed value): the field takes a given value on the boundary. Example: velocity zero on a wall.
-- **Neumann** (fixed gradient): the normal derivative of the field takes a given value, usually zero. Example: velocity does not change in the direction normal to an outlet. OpenFOAM calls the zero-gradient case `zeroGradient`.
+- **[Dirichlet]{.idx}** (fixed value): the field takes a given value on the boundary. Example: velocity zero on a wall.
+- **[Neumann]{.idx}** (fixed gradient): the normal derivative of the field takes a given value, usually zero. Example: velocity does not change in the direction normal to an outlet. OpenFOAM calls the zero-gradient case `zeroGradient`.
 - **Mixed** conditions blend the two, for example according to whether flow is entering or leaving.
 
 Physically the conditions fall into four groups.
@@ -235,7 +235,7 @@ An airfoil in open air, a car in a virtual tunnel and a pipe with an inlet and o
 
 ## Dimensional analysis and similarity
 
-Dimensional analysis answers the question "which combinations of parameters matter?" without solving anything. The Buckingham $\Pi$ theorem states that a physical relation among $n$ dimensional variables with $k$ independent fundamental dimensions can be rewritten as a relation among $n-k$ dimensionless groups [@white2011].
+Dimensional analysis answers the question "which combinations of parameters matter?" without solving anything. The [Buckingham]{.idx} $\Pi$ theorem states that a physical relation among $n$ dimensional variables with $k$ independent fundamental dimensions can be rewritten as a relation among $n-k$ dimensionless groups [@white2011].
 
 Take a body in a steady incompressible flow. The drag force depends on speed $U$, a size $L$, fluid density $\rho$ and viscosity $\mu$. That is five variables ($F$, $U$, $L$, $\rho$, $\mu$) and three dimensions (mass, length, time), leaving two groups:
 
@@ -258,7 +258,7 @@ Add roughness, Mach number, or the shape's angle of attack and more groups appea
 
 ### Similarity
 
-Two flows are **dynamically similar** if their geometry is similar and their dimensionless groups match. Then their coefficients are equal, and one can stand in for the other. This is the principle behind wind tunnel and towing tank testing, and behind model-scale CFD validation.
+Two flows are **[dynamically similar]{.idx}** if their geometry is similar and their dimensionless groups match. Then their coefficients are equal, and one can stand in for the other. This is the principle behind wind tunnel and towing tank testing, and behind model-scale CFD validation.
 
 ::: example
 **Scaling a model.** A wing of chord 0.2 m flies at 30 m/s in air, $\nu=1.5\times10^{-5}$ m^2^/s, so $\mathrm{Re}=4\times10^5$. A half-scale model has chord $L_m=0.1$ m. Find the model speed $U_m$ that keeps Re.

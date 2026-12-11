@@ -7,11 +7,11 @@ title: "Meshing Theory"
 ## What you will learn
 
 - Why a mesh is needed and what limits its quality.
-- The difference between structured and unstructured meshes.
+- The difference between [structured]{.idx} and unstructured meshes.
 - What `blockMesh` builds and what the three stages of `snappyHexMesh` do.
 - How refinement levels set cell size, and how distance shells and surface refinement place small cells.
-- How boundary layers are specified, and how to choose the number of layers, the expansion ratio and the final-layer thickness.
-- What non-orthogonality, skewness and aspect ratio measure, and what limits the application's quality gate applies.
+- How boundary layers are specified, and how to choose the number of layers, the [expansion ratio]{.idx} and the final-layer thickness.
+- What [non-orthogonality]{.idx}, skewness and aspect ratio measure, and what limits the application's quality gate applies.
 - When and how to override the gate, and what the override records.
 
 ## Why a mesh
@@ -41,7 +41,7 @@ OpenFOAM stores every mesh in the unstructured form, with an **owner** and a **n
 
 ## blockMesh and the background mesh
 
-`blockMesh` fills a box with a regular grid of hexahedral cells. You give it the extent of the box and the number of cells along each axis. In the application the box is the **background mesh**: the flow domain around the body, sized from the body's bounding box and the chord (the geometry's extent along $x$). The domain margins upstream and downstream are set in chords. Other axes take a flat margin of the upstream size.
+`blockMesh` fills a box with a regular grid of hexahedral cells. You give it the extent of the box and the number of cells along each axis. In the application the box is the **[background mesh]{.idx}**: the flow domain around the body, sized from the body's bounding box and the chord (the geometry's extent along $x$). The domain margins upstream and downstream are set in chords. Other axes take a flat margin of the upstream size.
 
 For each axis the achieved cell size is
 
@@ -61,14 +61,14 @@ For a two-dimensional case, one axis has a single cell layer and its two faces f
 
 [^ss]: Schematic in 2D. Real meshes are 3D and the cell counts shown are not to scale.
 
-**Stage 1: castellated mesh.** Starting from the background mesh, the tool splits every cell that intersects the surface into 8 (in 3D). It repeats until the requested **refinement level** is reached. It then removes cells inside the body, using a **material point** you place in the fluid to decide which side to keep. The result is a stair-stepped boundary. It follows the body to within one cell.
+**Stage 1: [castellated]{.idx} mesh.** Starting from the background mesh, the tool splits every cell that intersects the surface into 8 (in 3D). It repeats until the requested **refinement level** is reached. It then removes cells inside the body, using a **material point** you place in the fluid to decide which side to keep. The result is a stair-stepped boundary. It follows the body to within one cell.
 
 **Stage 2: snap.** Points on the stair-stepped boundary are moved onto the surface. Relaxation and smoothing passes move interior points with them, to keep cell shapes acceptable. The mesh now matches the geometry. Cells at sharp edges may be heavily distorted.
 
 **Stage 3: add layers.** Thin prism cells are grown from the surface into the flow. The mesh next to the wall is made fine in the normal direction without refining it in the other two. This is where the first cell height of Chapter 11 is set. The mesh is moved away from the wall to make room.
 
 ::: note
-Layer addition is the most failure-prone stage. It needs the surface mesh from stage 2 to be good, and gives up locally where there is not room, for example in narrow gaps and at sharp convex edges. The application parses the `snappyHexMesh` log and reports the **layer coverage** per patch: number of faces, average layers, thickness in metres, and the percentage of faces that received layers. Read it. Full coverage is a goal, not a guarantee.
+Layer addition is the most failure-prone stage. It needs the surface mesh from stage 2 to be good, and gives up locally where there is not room, for example in narrow gaps and at sharp convex edges. The application parses the `snappyHexMesh` log and reports the **[layer coverage]{.idx}** per patch: number of faces, average layers, thickness in metres, and the percentage of faces that received layers. Read it. Full coverage is a goal, not a guarantee.
 :::
 
 ### Settings the application fixes
@@ -273,7 +273,7 @@ A cell with perfect shape is a cube. Real cells are not. Three metrics, reported
 
 [^qm]: Definitions as used by OpenFOAM `checkMesh` [@jasak1996].
 
-**Non-orthogonality.** For two cells sharing a face, let $\mathbf{d}$ join their centres and $\mathbf{n}$ be the unit normal of the shared face. Non-orthogonality is the angle
+**[Non-orthogonality]{.idx}.** For two cells sharing a face, let $\mathbf{d}$ join their centres and $\mathbf{n}$ be the unit normal of the shared face. Non-orthogonality is the angle
 
 $$
 \theta = \arccos\!\left(\frac{\mathbf{d}\cdot\mathbf{n}}{|\mathbf{d}|}\right)
@@ -281,7 +281,7 @@ $$
 
 The diffusive flux is computed from the gradient along $\mathbf{d}$. When $\theta>0$ a correction is needed for the part of the gradient normal to the face. The larger $\theta$, the larger the correction, and the less stable and accurate the solution.
 
-**Skewness.** The line $\mathbf{d}$ between two cell centres should pass through the centre of the shared face. Skewness is the distance from where it does cross the face to the face centre, divided by $|\mathbf{d}|$. A skew mesh interpolates values to the face inaccurately, which creates numerical diffusion and error.
+**[Skewness]{.idx}.** The line $\mathbf{d}$ between two cell centres should pass through the centre of the shared face. Skewness is the distance from where it does cross the face to the face centre, divided by $|\mathbf{d}|$. A skew mesh interpolates values to the face inaccurately, which creates numerical diffusion and error.
 
 **Aspect ratio.** The ratio of the longest cell edge to the shortest. Boundary-layer cells are deliberately high-aspect-ratio. In a wall-resolved mesh, aspect ratios of several hundred are normal near the wall. The harm depends on whether the stretching is aligned with the flow.
 
@@ -309,7 +309,7 @@ If cells fail, the failed cells can be highlighted in the 3D view, taken from th
 
 ### Override
 
-You may choose to continue with a failed check. A mesh with a handful of cells at 72° may give a perfectly good result, and you may know why. The **Override mesh-quality gate?** dialog asks for a justification, and Cancel is its default button. The override is written to the change history as a `mesh_quality_override` entry with your text (Chapter 16), and the credibility record notes it. Do not use it to hide a mesh that is poor; use it when you have looked at where the bad cells are and judged the risk.
+You may choose to continue with a failed check. A mesh with a handful of cells at 72° may give a perfectly good result, and you may know why. The **Override [mesh-quality gate]{.idx}?** dialog asks for a justification, and Cancel is its default button. The override is written to the change history as a `mesh_quality_override` entry with your text (Chapter 16), and the credibility record notes it. Do not use it to hide a mesh that is poor; use it when you have looked at where the bad cells are and judged the risk.
 
 ::: warning
 Cells that fail the gate do not mean the run will fail. They mean the numerical error in their neighbourhood is larger and harder to estimate. Check the residual history and compare the results with a refined mesh (Chapter 15) before relying on them.
