@@ -523,7 +523,7 @@ endsolid bad
         let cut = ASCII_TETRAHEDRON
             .rfind("    endloop")
             .expect("fixture has an endloop");
-        match parse_bytes(ASCII_TETRAHEDRON[..cut].as_bytes()) {
+        match parse_bytes(&ASCII_TETRAHEDRON.as_bytes()[..cut]) {
             Err(StlError::Malformed(msg)) => assert!(msg.contains("ends inside a facet"), "{msg}"),
             other => panic!("expected Malformed, got {other:?}"),
         }
