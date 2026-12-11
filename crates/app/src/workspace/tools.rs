@@ -116,8 +116,8 @@ pub const TOOLS: [ToolSpec; 12] = [
         ToolKind::Core,
         "🗐",
         Edge::Bottom,
-        // Tall enough for a few log lines: a docked log is never squeezed to one row.
-        (200.0, 120.0),
+        // Tall enough for a few log lines (and below the default share at a 700 pt dock).
+        (200.0, 100.0),
         (600.0, 200.0),
     ),
     spec(
