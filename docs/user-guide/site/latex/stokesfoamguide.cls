@@ -151,8 +151,13 @@
 \fvset{breaklines=true,breakanywhere=true,breaksymbolleft={},breakindent=1.2em}
 % IBM Plex has no straight phi (U+03D5, what unicode-math means by \phi): use the curly one
 \AtBeginDocument{\let\phi\varphi}
+% the same for the lunate epsilon (U+03F5, unicode-math's \epsilon)
+\AtBeginDocument{\let\epsilon\varepsilon}
 \RequirePackage{newunicodechar}
 \newunicodechar{ϕ}{φ}
+\newunicodechar{ϵ}{ε}
+% the app's field-help glyph (U+24D8) is not in Plex: draw a circled i
+\newunicodechar{ⓘ}{\textcircled{\scriptsize i}}
 \newcommand{\sfinline}[1]{\texttt{#1}}
 % a figure's `source=` line: printed under the caption, left out of the list of figures
 \newcommand{\figsource}[1]{\ifx\protect\@typeset@protect\\[2pt]{\sfMonoFont\footnotesize\color{sfMuted}#1}\fi}
