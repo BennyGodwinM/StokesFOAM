@@ -442,18 +442,15 @@ fn row_ui(ui: &mut egui::Ui, input: &RowInput) -> RowOutput {
                                    label: &str,
                                    enabled: bool,
                                    hover: String| {
-                        // egui 0.28 hands a Tab press to a disabled button and then takes the
-                        // focus back, ending the walk through the table: a disabled control is
-                        // drawn with a hover-only sense, so Tab steps over it (WCAG 2.1.1).
-                        let button = if enabled {
-                            egui::Button::new(label)
-                        } else {
-                            egui::Button::new(label).sense(egui::Sense::hover())
-                        };
-                        let response = ui
-                            .add_enabled(enabled, button)
-                            .on_hover_text(hover.clone())
-                            .on_disabled_hover_text(hover);
+                        // A disabled control is drawn with a hover-only sense, so Tab steps
+                        // over it instead of ending the walk through the table (WCAG 2.1.1).
+                        let response = crate::widgets::skippable::add_enabled_skippable(
+                            ui,
+                            enabled,
+                            egui::Button::new(label),
+                        )
+                        .on_hover_text(hover.clone())
+                        .on_disabled_hover_text(hover);
                         responses.push((control, response));
                     };
                     // TOR-06-9hxOvqI: a rolled-back change is kept for audit only — no control
