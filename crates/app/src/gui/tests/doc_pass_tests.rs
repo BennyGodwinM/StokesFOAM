@@ -91,6 +91,33 @@ fn test_zoom_change_shows_the_percentage_and_the_status_bar_keeps_it() {
     assert_eq!(shown, 1, "the indicator only: the status bar hides 100%");
 }
 
+/// Ctrl+Shift+O on a tab with nothing to open in ParaView stays on that tab and shows the
+/// banner above it.
+#[test]
+fn test_open_in_paraview_with_nothing_to_open_stays_on_the_tab() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.active_tab = 0;
+    settle_frames(&ctx, &mut app, 2);
+    press_keys(
+        &ctx,
+        &mut app,
+        egui::Key::O,
+        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+    );
+    assert_eq!(app.active_tab, 0, "the tab does not change");
+    let output = frame(&ctx, &mut app, vec![]);
+    assert!(
+        painted(&output, paraview::NOTHING_TO_OPEN_PROBLEM),
+        "{:?}",
+        text_list(&output)
+    );
+    // Dismiss clears it.
+    let output = click(&ctx, &mut app, &output, "Dismiss");
+    assert!(app.project_banner.is_none());
+    assert!(!painted(&output, paraview::NOTHING_TO_OPEN_PROBLEM));
+}
+
 /// S-05 hands the case's fields and its volume mesh to the viewer: the viewer's field list,
 /// colour map and range are the ones the legend under the view reports; the image export
 /// popover offers 1x/2x/4x and a transparent background.
