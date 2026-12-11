@@ -13755,3 +13755,48 @@ fn test_bas_04_mon_03_recent_projects_and_hidden_residuals_survive_a_relaunch() 
     assert_eq!(relaunched.recent_projects.entries()[0].name, "Wing Study");
     assert!(relaunched.run_monitoring.hidden_residuals.contains("k"));
 }
+
+/// PRJ-07: File > Export Case… writes a clean copy of the project's case into the folder the
+/// user picks (its default name is the project's), and the outcome is shown above every tab.
+#[test]
+fn test_prj07_export_case_command_writes_a_clean_copy_and_says_so() {
+    let (dir, case_dir, mut app, ctx) = s05_app("prj07-export");
+    write_reference_case(&case_dir);
+    std::fs::create_dir_all(case_dir.join("processor0")).unwrap();
+    std::fs::write(case_dir.join("log.rhoSimpleFoam"), "Time = 1\n").unwrap();
+    let asked: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&asked);
+    let dest = dir.join("exported");
+    let target = dest.clone();
+    app.case_export_dialog = Box::new(move |name| {
+        sink.lock().unwrap().push(name.to_string());
+        Some(target.clone())
+    });
+    app.export_case_command();
+    assert_eq!(*asked.lock().unwrap(), vec!["Post Study-case".to_string()]);
+    assert!(dest.join("system/controlDict").is_file());
+    assert!(dest.join("constant/polyMesh").is_dir());
+    assert!(dest.join("Allrun").is_file());
+    assert!(!dest.join("processor0").exists());
+    assert!(!dest.join("log.rhoSimpleFoam").exists());
+    let note = app.export_note.clone().expect("outcome shown");
+    assert!(
+        note.ends_with("to 'exported'. Run it from a WSL terminal with ./Allrun."),
+        "{note}"
+    );
+    settled_with(&ctx, &mut app, TALL_WINDOW, &[note.as_str()]);
+
+    // Exporting again into the same, now non-empty, folder is refused with the fix.
+    app.export_note = None;
+    app.export_case_command();
+    let banner = app.project_banner.clone().expect("refusal shown");
+    assert_eq!(
+        banner.problem,
+        "Could not export the case: the chosen folder is not empty."
+    );
+    assert_eq!(
+        banner.next_action,
+        "Choose an empty folder or a new folder name."
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

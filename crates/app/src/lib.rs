@@ -1,3 +1,4 @@
+pub mod case_export;
 pub mod case_files;
 pub mod cli;
 pub mod gui;

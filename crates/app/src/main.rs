@@ -24,6 +24,10 @@ fn main() {
             tracing::error!("self-check: error level");
             std::process::exit(EXIT_SUCCESS);
         }
+        Some(Command::ExportCase { case, dest }) => {
+            logging::init();
+            std::process::exit(cli::export_case(&case, &dest));
+        }
         Some(command @ Command::RunScript { .. }) => {
             logging::init();
             let options = command.headless_options().unwrap_or_default();

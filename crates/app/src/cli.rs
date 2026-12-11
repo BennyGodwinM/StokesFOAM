@@ -100,6 +100,19 @@ pub enum Command {
         #[arg(long, hide = true)]
         app_state: Option<std::path::PathBuf>,
     },
+    /// PRJ-07: export a clean, portable copy of a case folder — system/, constant/ (mesh
+    /// included) and 0/, with no processor folders, later time folders, logs or
+    /// postProcessing — plus an Allrun that runs it from a plain WSL terminal.
+    ///
+    /// DEST must not exist yet or be an empty folder. stdout gets the one-line outcome; exit
+    /// code 0 on success, 1 when the case cannot be exported (no controlDict or mesh, a folder
+    /// that is not empty or not writable).
+    ExportCase {
+        /// The case folder to export.
+        case: std::path::PathBuf,
+        /// The new folder to write the clean copy to.
+        dest: std::path::PathBuf,
+    },
     /// Initialize logging and exit — used by this epic's own tests to observe the startup
     /// log line and level formatting without launching the GUI or depending on run-script.
     #[command(hide = true)]
@@ -284,6 +297,27 @@ fn none_found_message() -> String {
 pub const EXIT_SUCCESS: i32 = 0;
 pub const EXIT_OPERATIONAL_FAILURE: i32 = 1;
 pub const EXIT_INVALID_INVOCATION: i32 = 2;
+
+/// PRJ-07: `stokesfoam export-case <CASE> <DEST>`. Returns the exit code.
+pub fn export_case(case: &std::path::Path, dest: &std::path::Path) -> i32 {
+    let wsl = wsl2_bridge::windows_to_wsl_path(case).ok();
+    match crate::case_export::export_case(case, dest, wsl.as_deref()) {
+        Ok(report) => {
+            let name = dest
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned()) // path-ok: the folder name only
+                .unwrap_or_default();
+            tracing::info!("export-case: exported {} files", report.files_copied);
+            println!("{}", report.summary(&name));
+            EXIT_SUCCESS
+        }
+        Err(e) => {
+            tracing::error!("export-case: {e}");
+            eprintln!("Error: {e}");
+            EXIT_OPERATIONAL_FAILURE
+        }
+    }
+}
 
 /// TOR-01-wCJb3Tc: the one stdout line a case produces — `<case>: completed` or
 /// `<case>: failed`, nothing else. Every diagnostic and progress line goes to stderr.

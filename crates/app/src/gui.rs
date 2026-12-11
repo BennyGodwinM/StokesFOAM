@@ -60,6 +60,8 @@ const QUIT_MENU_TEXT: &str = "Quit";
 /// TOR-04-tELvvgt: File > Settings… — no accelerator (Windows has no standard one for
 /// Settings).
 const SETTINGS_MENU_TEXT: &str = "Settings…";
+/// PRJ-07: File > Export Case… writes a clean, portable copy of the project's case.
+const EXPORT_CASE_MENU_TEXT: &str = "Export Case…";
 
 /// The native menu bar plus the ids of its custom (non-predefined) items, whose clicks
 /// `MenuRouter` routes.
@@ -70,6 +72,7 @@ struct NativeMenu {
     open_project_id: muda::MenuId,
     export_report_id: muda::MenuId,
     settings_id: muda::MenuId,
+    export_case_id: muda::MenuId,
     run_id: muda::MenuId,
     stop_id: muda::MenuId,
     quit_id: muda::MenuId,
@@ -189,6 +192,8 @@ fn build_native_menu_unlocked() -> NativeMenu {
         Some(Accelerator::new(Some(modifiers), code)),
     );
     let _ = file_menu.append(&export_report_item);
+    let export_case_item = MenuItem::new(EXPORT_CASE_MENU_TEXT, true, None::<Accelerator>);
+    let _ = file_menu.append(&export_case_item);
     let settings_item = MenuItem::new(SETTINGS_MENU_TEXT, true, None::<Accelerator>);
     let _ = file_menu.append(&settings_item);
     let _ = file_menu.append(&PredefinedMenuItem::separator());
@@ -246,6 +251,7 @@ fn build_native_menu_unlocked() -> NativeMenu {
         open_project_id: open_project_item.id().clone(),
         export_report_id: export_report_item.id().clone(),
         settings_id: settings_item.id().clone(),
+        export_case_id: export_case_item.id().clone(),
         run_id: run_item.id().clone(),
         stop_id: stop_item.id().clone(),
         quit_id: quit_item.id().clone(),
@@ -653,6 +659,11 @@ struct StokesFoamApp {
     /// Asks where to save the Post-Processing report (a native Save dialog in the app; tests
     /// return a path directly). Gets the suggested file name.
     report_save_dialog: ReportPathPicker,
+    /// PRJ-07: asks where to export the case — given the default folder name, returns the new
+    /// folder to create (a native folder picker; tests substitute a scratch folder).
+    case_export_dialog: ReportPathPicker,
+    /// PRJ-07: the last case export's outcome, shown above every tab until dismissed.
+    export_note: Option<String>,
 }
 
 /// Makes a backend for the chosen OpenFOAM installation (Epic 5VCJdAl).
@@ -682,6 +693,23 @@ fn open_in_notepad(path: &Path) -> std::io::Result<()> {
 
 /// TOR-05-7Bqk6Wh / Desktop conventions: the native Save dialog for the report, filtered to
 /// text files.
+/// PRJ-07: a native folder picker for where the exported case goes; the export is a new
+/// folder named `default_name` inside the chosen one.
+fn export_case_dialog(default_name: &str) -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Export case to folder")
+        .pick_folder()
+        .map(|parent| {
+            let mut dest = parent.join(default_name);
+            let mut n = 2;
+            while dest.exists() {
+                dest = parent.join(format!("{default_name}-{n}"));
+                n += 1;
+            }
+            dest
+        })
+}
+
 fn save_report_dialog(default_name: &str) -> Option<PathBuf> {
     rfd::FileDialog::new()
         .set_file_name(default_name)
@@ -954,6 +982,8 @@ impl StokesFoamApp {
             clock_offset: std::time::Duration::ZERO,
             post_processing_entered: false,
             report_save_dialog: Box::new(save_report_dialog),
+            case_export_dialog: Box::new(export_case_dialog),
+            export_note: None,
             new_project_state: ProjectState::default(),
         };
         // TOR-04-RGQuJRC: the project core count defaults to this machine's physical cores − 1.
@@ -2487,9 +2517,22 @@ impl StokesFoamApp {
         self.render_unrecorded_confirm(ctx);
 
         // TOR-08-LkkHBWw and failed saves: banners shown above every tab.
-        if self.recovery_banner.is_some() || self.project_banner.is_some() {
+        if self.recovery_banner.is_some()
+            || self.project_banner.is_some()
+            || self.export_note.is_some()
+        {
             egui::TopBottomPanel::top("project_banners").show(ctx, |ui| {
                 crate::widgets::skippable::add_enabled_ui_behind_modal(ui, modal_open, |ui| {
+                    if let Some(note) = &self.export_note {
+                        let mut dismiss = false;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(note);
+                            dismiss = ui.button("Dismiss").clicked();
+                        });
+                        if dismiss {
+                            self.export_note = None;
+                        }
+                    }
                     if let Some(banner) = self.recovery_banner.clone() {
                         if ui
                             .push_id("recovery_banner", |ui| banner.ui(ui))
@@ -3488,6 +3531,40 @@ impl StokesFoamApp {
         }
     }
 
+    /// PRJ-07: File > Export Case… — asks for a folder and writes a clean, portable copy of the
+    /// project's case there (inputs and mesh, no run results, an Allrun); the outcome is shown
+    /// above every tab.
+    fn export_case_command(&mut self) {
+        let case_dir = self.mesh.case_dir.clone();
+        if !case_dir.join("system/controlDict").is_file() {
+            self.project_banner = Some(ErrorBanner::new(
+                "Nothing to export yet: this project has no case.",
+                "Generate the mesh on the Mesh Workspace, then choose File > Export Case… again.",
+                "Dismiss",
+            ));
+            return;
+        }
+        let (_, name) = self.project_dir_and_name();
+        let Some(dest) = (self.case_export_dialog)(&format!("{name}-case")) else {
+            return;
+        };
+        let wsl = wsl2_bridge::windows_to_wsl_path(&case_dir).ok();
+        match crate::case_export::export_case(&case_dir, &dest, wsl.as_deref()) {
+            Ok(report) => {
+                let folder = dest
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned()) // path-ok: the folder name only
+                    .unwrap_or_default();
+                tracing::info!("export case: exported {} files", report.files_copied);
+                self.export_note = Some(report.summary(&folder));
+            }
+            Err(e) => {
+                tracing::error!("export case: {e}");
+                self.project_banner = Some(ErrorBanner::new(e.problem, e.next_action, "Dismiss"));
+            }
+        }
+    }
+
     /// File > Export Report… / Ctrl+E: exports from Post-Processing when it shows a case, and
     /// otherwise says why nothing was exported and what to do.
     fn export_report_command(&mut self) {
@@ -4096,6 +4173,8 @@ impl StokesFoamApp {
             self.open_existing_project();
         } else if *id == self.native_menu.export_report_id && !modal_open {
             self.export_report_command();
+        } else if *id == self.native_menu.export_case_id && !modal_open {
+            self.export_case_command();
         } else if *id == self.native_menu.settings_id && !modal_open {
             // TOR-04-tELvvgt: File > Settings… opens Settings > OpenFOAM (S-07).
             self.openfoam.open_screen(None);
