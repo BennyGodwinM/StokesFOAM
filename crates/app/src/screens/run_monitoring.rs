@@ -1962,8 +1962,9 @@ GAMG:  Solving for p, Initial residual = 0.00005, Final residual = 0.000005, No 
         let summary = &reloaded.records[0].summary;
         assert_eq!(summary.solver.as_deref(), Some("simpleFoam"));
         assert!(summary.duration_s.is_some(), "{summary:?}");
-        assert_eq!(summary.final_residuals["p"], 0.0005);
-        assert_eq!(summary.final_residuals["Ux"], 0.00005);
+        // The last iteration's Initial residuals (what the app plots and judges).
+        assert_eq!(summary.final_residuals["p"], 0.00005);
+        assert_eq!(summary.final_residuals["Ux"], 0.000005);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

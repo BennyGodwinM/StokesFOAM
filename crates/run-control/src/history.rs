@@ -455,9 +455,10 @@ mod tests {
         assert_eq!(summary.duration_s, Some(65));
         assert_eq!(summary.mesh_cells, None);
         assert_eq!(summary.final_residuals.len(), 2, "{summary:?}");
-        // The app plots OpenFOAM's Final residual; the last iteration's values are kept.
-        assert_eq!(summary.final_residuals["Ux"], 0.001);
-        assert_eq!(summary.final_residuals["p"], 0.0002);
+        // The app plots each field's Initial residual (what `residualControl` checks); the last
+        // iteration's values are kept.
+        assert_eq!(summary.final_residuals["Ux"], 0.125);
+        assert_eq!(summary.final_residuals["p"], 0.0625);
     }
 
     /// TOR-04-5XAwmFI: 2 headless runs and 1 interactive run all appear, each with its source.
