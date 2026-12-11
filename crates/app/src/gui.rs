@@ -3128,57 +3128,111 @@ impl StokesFoamApp {
         // Issue #149 review: the held project save is shown for as long as it is held, drawn
         // from the flag itself — a later message on the banner slot cannot hide it.
         if self.history_hold {
-            egui::TopBottomPanel::top("history_hold_strip").show(ctx, |ui| {
-                crate::widgets::skippable::add_enabled_ui_behind_modal(ui, modal_open, |ui| {
-                    ui.colored_label(ui.visuals().error_fg_color, HISTORY_HOLD_TITLE);
-                    ui.label(format!(
-                        "The change history cannot be written ({}). Your edits are kept in \
-                         memory and recovery copies are still written; the project file is not \
-                         updated until the history can be, so it never gets ahead of it.",
-                        self.history_hold_reason
-                    ));
-                    if ui.button(SAVE_ANYWAY_LABEL).clicked() {
-                        let _ = self.save_project_anyway();
-                    }
+            egui::TopBottomPanel::top("history_hold_strip")
+                .default_height(120.0)
+                .show(ctx, |ui| {
+                    crate::widgets::skippable::add_enabled_ui_behind_modal(ui, modal_open, |ui| {
+                        ui.add_space(crate::theme::space::XS);
+                        let detail = format!(
+                            "The change history cannot be written ({}). Your edits are kept in \
+                             memory and recovery copies are still written; the project file is \
+                             not updated until the history can be, so it never gets ahead of it.",
+                            self.history_hold_reason
+                        );
+                        let save_anyway = crate::widgets::kit::banner(
+                            ui,
+                            crate::theme::Status::Error,
+                            HISTORY_HOLD_TITLE,
+                            Some(&detail),
+                            |ui| crate::widgets::kit::secondary_button(ui, SAVE_ANYWAY_LABEL),
+                        );
+                        if save_anyway.clicked() {
+                            let _ = self.save_project_anyway();
+                        }
+                    });
                 });
-            });
         }
 
         // Issue #149 review: edits that no history and no marker records, kept until seen. Its own
         // strip: opening or recovering a project cannot overwrite it.
         if !self.unrecorded_history.is_empty() {
-            egui::TopBottomPanel::top("unrecorded_history_strip").show(ctx, |ui| {
-                crate::widgets::skippable::add_enabled_ui_behind_modal(ui, modal_open, |ui| {
-                    ui.colored_label(ui.visuals().error_fg_color, UNRECORDED_TITLE);
-                    if self.unrecorded_collapsed {
-                        // Out of the way, but kept: the record is not cleared by hiding it.
-                        if ui.button(UNRECORDED_SHOW_LABEL).clicked() {
-                            self.unrecorded_collapsed = false;
+            egui::TopBottomPanel::top("unrecorded_history_strip")
+                .default_height(if self.unrecorded_collapsed {
+                    72.0
+                } else {
+                    140.0
+                })
+                .show(ctx, |ui| {
+                    crate::widgets::skippable::add_enabled_ui_behind_modal(ui, modal_open, |ui| {
+                        ui.add_space(crate::theme::space::XS);
+                        if self.unrecorded_collapsed {
+                            // Out of the way, but kept: the record is not cleared by hiding it.
+                            let show = crate::widgets::kit::banner(
+                                ui,
+                                crate::theme::Status::Warn,
+                                UNRECORDED_TITLE,
+                                None,
+                                |ui| {
+                                    crate::widgets::kit::tertiary_button(ui, UNRECORDED_SHOW_LABEL)
+                                },
+                            );
+                            if show.clicked() {
+                                self.unrecorded_collapsed = false;
+                            }
+                            return;
                         }
-                        return;
-                    }
-                    for u in &self.unrecorded_history {
-                        ui.label(format!(
-                            "'{}' was saved with {} its change history does not have: {}.",
-                            u.project_name,
-                            if u.edit_count() == 1 {
-                                "1 edit".to_string()
-                            } else {
-                                format!("{} edits", u.edit_count())
+                        let lines: Vec<String> = self
+                            .unrecorded_history
+                            .iter()
+                            .map(|u| {
+                                format!(
+                                    "'{}' was saved with {} its change history does not have: \
+                                     {}.",
+                                    u.project_name,
+                                    if u.edit_count() == 1 {
+                                        "1 edit".to_string()
+                                    } else {
+                                        format!("{} edits", u.edit_count())
+                                    },
+                                    u.described()
+                                )
+                            })
+                            .collect();
+                        let (hide, discard) = crate::widgets::kit::banner(
+                            ui,
+                            crate::theme::Status::Warn,
+                            UNRECORDED_TITLE,
+                            None,
+                            |ui| {
+                                for line in &lines {
+                                    ui.add(egui::Label::new(line.as_str()).wrap());
+                                }
+                                ui.add(
+                                    egui::Label::new(
+                                        "The history could not be written and neither could \
+                                         the record of what it is missing. Check the History & \
+                                         Trust screen and add what you need by hand.",
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add_space(crate::theme::space::XS);
+                                ui.horizontal(|ui| {
+                                    let hide = crate::widgets::kit::secondary_button(
+                                        ui,
+                                        UNRECORDED_HIDE_LABEL,
+                                    );
+                                    let discard = crate::widgets::kit::tertiary_button(
+                                        ui,
+                                        UNRECORDED_DISCARD_LABEL,
+                                    );
+                                    (hide, discard)
+                                })
+                                .inner
                             },
-                            u.described()
-                        ));
-                    }
-                    ui.label(
-                        "The history could not be written and neither could the record of what \
-                         it is missing. Check the History & Trust screen and add what you need \
-                         by hand.",
-                    );
-                    ui.horizontal(|ui| {
-                        if ui.button(UNRECORDED_HIDE_LABEL).clicked() {
+                        );
+                        if hide.clicked() {
                             self.unrecorded_collapsed = true;
                         }
-                        let discard = ui.button(UNRECORDED_DISCARD_LABEL);
                         if discard.clicked() {
                             self.unrecorded_confirm_return = Some(discard.id);
                             self.unrecorded_confirm_open = true;
@@ -3186,7 +3240,6 @@ impl StokesFoamApp {
                         }
                     });
                 });
-            });
         }
         self.render_unrecorded_confirm(ctx);
 

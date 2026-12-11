@@ -208,6 +208,35 @@ pub fn colormap(t: f32) -> [f32; 3] {
     [lerp(a.0, b.0), lerp(a.1, b.1), lerp(a.2, b.2)]
 }
 
+/// The brand categorical order for plot series (residuals, force coefficients) on the dark
+/// theme: blue, amber, teal, coral, violet.
+pub const SERIES_DARK: [Rgb; 5] = [
+    (0x5B, 0x9B, 0xFF),
+    (0xF5, 0xA5, 0x24),
+    (0x2C, 0xC4, 0xA8),
+    (0xF0, 0x67, 0x4E),
+    (0x9B, 0x87, 0xF5),
+];
+
+/// The same categorical order on the light theme (darker, for contrast on white).
+pub const SERIES_LIGHT: [Rgb; 5] = [
+    (0x2F, 0x6F, 0xEB),
+    (0xE0, 0x90, 0x0A),
+    (0x13, 0x9C, 0x84),
+    (0xD8, 0x49, 0x2F),
+    (0x7A, 0x63, 0xDB),
+];
+
+/// The colour of plot series `i` (wrapping after five) for the current theme.
+pub fn series_color(visuals: &egui::Visuals, i: usize) -> egui::Color32 {
+    let palette = if visuals.dark_mode {
+        &SERIES_DARK
+    } else {
+        &SERIES_LIGHT
+    };
+    color32(palette[i % palette.len()])
+}
+
 /// A token as linear 0-1 floats, for GPU vertex colours.
 pub fn rgb_f32((r, g, b): Rgb) -> [f32; 3] {
     [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0]

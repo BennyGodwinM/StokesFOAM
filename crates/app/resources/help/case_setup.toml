@@ -272,6 +272,35 @@ body axes:  dragDir (cos α, 0, −sin α), liftDir (sin α, 0, cos α)
 guide = "22-s03-case-setup#monitor-forces-and-moments"
 
 [[topic]]
+id = "case.pitch_axis"
+title = "Pitch axis (lift × drag)"
+summary = "The axis the pitching moment Cm is taken about, derived from the drag and lift directions as lift × drag. It is shown, not entered."
+unit = "unit vector"
+typical = "Drag (1, 0, 0) and lift (0, 0, 1) give the pitch axis (0, 1, 0): a positive Cm is nose up."
+effect = "Sets the sign and axis of Cm in the forceCoeffs output and on the Run and Post-Processing screens."
+risk = "Swapping drag and lift, or giving lift the opposite sign, flips the pitch axis and so the sign of Cm."
+theory = '''
+e_pitch = (e_lift × e_drag) / |e_lift × e_drag|
+C_m = M · e_pitch / (½ ρ U² A l)
+'''
+related = ["case.drag_direction", "case.lift_direction", "case.moment_centre"]
+dictionary = "system/controlDict › forceCoeffs1.pitchAxis"
+guide = "22-s03-case-setup#monitor-forces-and-moments"
+
+[[topic]]
+id = "case.scheme_defaults"
+title = "Reset the schemes to their defaults"
+summary = "Puts the three discretisation schemes back to the declared defaults: Gauss upwind, Gauss linear and Gauss linear corrected, and the turbulence model to its default."
+unit = "—"
+typical = "After trying a preset or a hand-written scheme that would not converge."
+effect = "Rewrites the three schemes and the model at once; the change is recorded in the history and Ctrl+Z restores the previous schemes."
+risk = "The defaults are first order for convection: good for reaching a converged field, biased for the reported numbers."
+how_to_choose = "Reset when a run diverges after a scheme change; switch to a second-order preset again once it converges."
+related = ["case.div_scheme", "case.grad_scheme", "case.laplacian_scheme", "presets"]
+dictionary = "system/fvSchemes › divSchemes, gradSchemes, laplacianSchemes"
+guide = "22-s03-case-setup#step-3-numerics"
+
+[[topic]]
 id = "case.div_scheme"
 title = "Divergence (convection) scheme"
 summary = "How face values of U, k and ε/ω are interpolated for the convection terms. Written as 'bounded <scheme>' for div(phi,U), div(phi,k) and div(phi,ε or ω)."

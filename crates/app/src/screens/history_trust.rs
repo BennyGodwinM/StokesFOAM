@@ -33,8 +33,8 @@ use crate::screens::convergence_study::ConvergenceStudyPanel;
 use crate::screens::credibility_record::CredibilityPanel;
 use crate::theme;
 use crate::widgets::error_banner::ErrorBanner;
+use crate::widgets::kit;
 use crate::widgets::modal::{self, ModalFocus};
-use crate::widgets::skippable::add_enabled_skippable;
 use change_history::{
     category, ChangeEntry, ChangeLog, DependencyConflict, SuppressOutcome, Suppressibility,
     PROJECT_EDIT_KIND,
@@ -453,44 +453,65 @@ fn row_ui(ui: &mut egui::Ui, input: &RowInput) -> RowOutput {
                                    hover: String| {
                         // A disabled control is drawn with a hover-only sense, so Tab steps
                         // over it instead of ending the walk through the table (WCAG 2.1.1).
-                        let response = add_enabled_skippable(ui, enabled, egui::Button::new(label))
-                            .on_hover_text(hover.clone())
-                            .on_disabled_hover_text(hover);
+                        // Tertiary (text-only) styling keeps a 15+ row table calm; the
+                        // control still goes through the #177 skippable helper.
+                        let response =
+                            kit::skippable_button(ui, kit::ButtonKind::Tertiary, label, enabled)
+                                .on_hover_text(hover.clone())
+                                .on_disabled_hover_text(hover);
                         responses.push((control, response));
                     };
                     // TOR-06-9hxOvqI: a rolled-back change is kept for audit only — no control
                     // on its row applies it, suppresses it or rolls back to it.
-                    if view.rolled_back_by.is_none() {
-                        if view.suppressed {
+                    let mut undo_target_reason = None;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = theme::space::XS;
+                        if view.rolled_back_by.is_none() {
+                            if view.suppressed {
+                                add(
+                                    ui,
+                                    RowControl::Restore,
+                                    RESTORE_BUTTON,
+                                    enabled_by_job && view.restore_blocked_by.is_none(),
+                                    match view.restore_blocked_by {
+                                        Some(creator) => {
+                                            crate::history_actions::restore_blocked_text(
+                                                id, creator,
+                                            )
+                                        }
+                                        None => format!("Bring change #{id} back into the case"),
+                                    },
+                                );
+                            } else if view.suppress_offered {
+                                add(
+                                    ui,
+                                    RowControl::Suppress,
+                                    SUPPRESS_BUTTON,
+                                    enabled_by_job,
+                                    format!(
+                                        "Rebuild the case as if change #{id} had never been made"
+                                    ),
+                                );
+                            }
                             add(
                                 ui,
-                                RowControl::Restore,
-                                RESTORE_BUTTON,
-                                enabled_by_job && view.restore_blocked_by.is_none(),
-                                match view.restore_blocked_by {
-                                    Some(creator) => {
-                                        crate::history_actions::restore_blocked_text(id, creator)
-                                    }
-                                    None => format!("Bring change #{id} back into the case"),
-                                },
-                            );
-                        } else if view.suppress_offered {
-                            add(
-                                ui,
-                                RowControl::Suppress,
-                                SUPPRESS_BUTTON,
-                                enabled_by_job,
-                                format!("Rebuild the case as if change #{id} had never been made"),
+                                RowControl::RollBack,
+                                ROLL_BACK_BUTTON,
+                                view.roll_back.is_ok(),
+                                format!("Return the case to the state right after change #{id}"),
                             );
                         }
-                        add(
-                            ui,
-                            RowControl::RollBack,
-                            ROLL_BACK_BUTTON,
-                            view.roll_back.is_ok(),
-                            format!("Return the case to the state right after change #{id}"),
-                        );
-                    }
+                        if input.is_undo_target {
+                            add(
+                                ui,
+                                RowControl::UndoRollback,
+                                UNDO_ROLLBACK_BUTTON,
+                                enabled_by_job,
+                                format!("Return the case to how it was before roll-back #{id}"),
+                            );
+                            undo_target_reason = input.running;
+                        }
+                    });
                     if let Err(reason) = &view.roll_back {
                         ui.add(
                             egui::Label::new(
@@ -501,15 +522,8 @@ fn row_ui(ui: &mut egui::Ui, input: &RowInput) -> RowOutput {
                             .wrap(),
                         );
                     }
-                    if input.is_undo_target {
-                        add(
-                            ui,
-                            RowControl::UndoRollback,
-                            UNDO_ROLLBACK_BUTTON,
-                            enabled_by_job,
-                            format!("Return the case to how it was before roll-back #{id}"),
-                        );
-                        if let Some(job) = input.running {
+                    {
+                        if let Some(job) = undo_target_reason {
                             ui.add(
                                 egui::Label::new(
                                     egui::RichText::new(format!(
@@ -1171,9 +1185,14 @@ impl HistoryTrust {
                         }
                     });
             }
+            ui.add_space(theme::space::M);
+            kit::hairline(ui);
+            ui.add_space(theme::space::S);
             ui.horizontal(|ui| {
-                let cancel = ui.button("Cancel");
-                let confirm = ui.button(spec.confirm_label);
+                // Safe option first and focused on open; the irreversible one carries the
+                // kit's destructive treatment so the two never read alike.
+                let cancel = kit::secondary_button(ui, "Cancel");
+                let confirm = kit::destructive_button(ui, spec.confirm_label);
                 buttons = Some((cancel, confirm));
             });
         });
