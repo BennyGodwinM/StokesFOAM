@@ -946,12 +946,18 @@ impl RunSession {
         let Some(criterion) = self.convergence_criterion else {
             return false;
         };
-        let values: Vec<f64> = self
-            .force_coeff_samples
+        // Only the trailing `window` samples decide convergence (`is_converged` looks at
+        // nothing else), so only those are mapped — this runs on every poll of the UI thread
+        // and the force-coefficient history grows without bound over a long run.
+        let samples = &self.force_coeff_samples;
+        if criterion.window == 0 || samples.len() < criterion.window {
+            return false;
+        }
+        let tail: Vec<f64> = samples[samples.len() - criterion.window..]
             .iter()
             .map(|s| criterion.quantity.value(s))
             .collect();
-        if !convergence::is_converged(&values, &criterion) {
+        if !convergence::is_converged(&tail, &criterion) {
             return false;
         }
         // TOR-04-vLvHbD1: "stop it with a final write" — ask the solver itself to write the

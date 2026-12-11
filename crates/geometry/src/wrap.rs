@@ -414,10 +414,9 @@ pub fn surface_samples(mesh: &TriangleMesh, spacing: f64) -> impl Iterator<Item 
 }
 
 fn worker_count() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .clamp(1, 16)
+    // The shared budget (`STOKESFOAM_THREADS`, default: logical cores minus one), so the wrap
+    // leaves the UI thread a core of its own.
+    parallel::thread_count().clamp(1, 16)
 }
 
 /// The largest `index.distance` over the samples of `mesh` at `spacing`, with the triangles

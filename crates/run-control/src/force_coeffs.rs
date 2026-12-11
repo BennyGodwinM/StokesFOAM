@@ -184,6 +184,11 @@ impl ForceCoeffsTail {
             return TailUpdate::Appended(Vec::new());
         };
         let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        if len == self.offset {
+            // Nothing was appended (the common case on almost every frame): no seek, read or
+            // allocation. `partial` never holds a complete line between polls.
+            return TailUpdate::Appended(Vec::new());
+        }
         let reset = len < self.offset;
         if reset {
             self.offset = 0;

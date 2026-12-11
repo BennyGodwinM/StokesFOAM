@@ -45,20 +45,40 @@ pub(crate) fn find_count_and_list_body(text: &str) -> Option<(usize, String)> {
     None
 }
 
-pub fn parse_points(text: &str) -> Result<Vec<[f64; 3]>, PostProcessingError> {
-    let (count, body) = find_count_and_list_body(text).ok_or(PostProcessingError::Incomplete)?;
-    let mut points = Vec::new();
-    for line in body.lines() {
-        let inner = line.trim().trim_start_matches('(').trim_end_matches(')');
-        let coords: Vec<f64> = inner
-            .split_whitespace()
-            .filter_map(|s| s.parse().ok())
-            .collect();
-        if coords.len() != 3 {
-            return Err(PostProcessingError::Incomplete);
+/// One `points` line `(x y z)` as its three coordinates. Tokens that are not numbers are
+/// ignored (as they always were), so exactly three numbers must remain.
+fn parse_point_line(line: &str) -> Option<[f64; 3]> {
+    let inner = line.trim().trim_start_matches('(').trim_end_matches(')');
+    let mut point = [0.0_f64; 3];
+    let mut found = 0;
+    for token in inner.split_whitespace() {
+        if let Ok(value) = token.parse::<f64>() {
+            if found < 3 {
+                point[found] = value;
+            }
+            found += 1;
         }
-        points.push([coords[0], coords[1], coords[2]]);
     }
+    (found == 3).then_some(point)
+}
+
+/// One `faces` line `N(i0 i1 ... iN-1)` as its point indices.
+fn parse_face_line(line: &str) -> Option<Vec<usize>> {
+    let line = line.trim();
+    let paren_idx = line.find('(')?;
+    let inner = line.get(paren_idx + 1..line.len().saturating_sub(1))?;
+    let indices: Vec<usize> = inner
+        .split_whitespace()
+        .filter_map(|s| s.parse().ok())
+        .collect();
+    (!indices.is_empty()).then_some(indices)
+}
+
+/// `points`: the list is read in line-aligned chunks on the worker threads (`list_parse`).
+pub fn parse_points(text: &str) -> Result<Vec<[f64; 3]>, PostProcessingError> {
+    let (count, points) = crate::list_parse::read_list(text, |line| {
+        parse_point_line(line).ok_or(PostProcessingError::Incomplete)
+    })?;
     if points.len() != count {
         return Err(PostProcessingError::Incomplete);
     }
@@ -67,25 +87,9 @@ pub fn parse_points(text: &str) -> Result<Vec<[f64; 3]>, PostProcessingError> {
 
 /// Each face entry is `N(i0 i1 ... iN-1)` — the point-index list for that face.
 pub fn parse_faces(text: &str) -> Result<Vec<Vec<usize>>, PostProcessingError> {
-    let (count, body) = find_count_and_list_body(text).ok_or(PostProcessingError::Incomplete)?;
-    let mut faces = Vec::new();
-    for line in body.lines() {
-        let line = line.trim();
-        let Some(paren_idx) = line.find('(') else {
-            return Err(PostProcessingError::Incomplete);
-        };
-        let Some(inner) = line.get(paren_idx + 1..line.len().saturating_sub(1)) else {
-            return Err(PostProcessingError::Incomplete);
-        };
-        let indices: Vec<usize> = inner
-            .split_whitespace()
-            .filter_map(|s| s.parse().ok())
-            .collect();
-        if indices.is_empty() {
-            return Err(PostProcessingError::Incomplete);
-        }
-        faces.push(indices);
-    }
+    let (count, faces) = crate::list_parse::read_list(text, |line| {
+        parse_face_line(line).ok_or(PostProcessingError::Incomplete)
+    })?;
     if faces.len() != count {
         return Err(PostProcessingError::Incomplete);
     }
@@ -94,15 +98,11 @@ pub fn parse_faces(text: &str) -> Result<Vec<Vec<usize>>, PostProcessingError> {
 
 /// `owner` and `neighbour` share the same shape: one cell index per line.
 pub fn parse_owner_or_neighbour(text: &str) -> Result<Vec<usize>, PostProcessingError> {
-    let (count, body) = find_count_and_list_body(text).ok_or(PostProcessingError::Incomplete)?;
-    let mut values = Vec::new();
-    for line in body.lines() {
-        let v: usize = line
-            .trim()
-            .parse()
-            .map_err(|_| PostProcessingError::Incomplete)?;
-        values.push(v);
-    }
+    let (count, values) = crate::list_parse::read_list(text, |line| {
+        line.trim()
+            .parse::<usize>()
+            .map_err(|_| PostProcessingError::Incomplete)
+    })?;
     if values.len() != count {
         return Err(PostProcessingError::Incomplete);
     }

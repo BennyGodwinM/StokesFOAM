@@ -1,8 +1,8 @@
 //! STL import — ASCII and binary. TOR-01-YJ2wc3w / TOR-01-fYqRRO5.
 
 use crate::mesh::TriangleMesh;
-use byteorder::{LittleEndian, ReadBytesExt};
-use std::collections::HashMap;
+use crate::weld::WeldTable;
+use parallel::prelude::*;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -81,11 +81,62 @@ fn is_binary_stl(bytes: &[u8]) -> bool {
     !(starts_with_solid && std::str::from_utf8(bytes).is_ok())
 }
 
+/// Triangles per worker chunk when a binary file is decoded in parallel (never fewer: a chunk
+/// must outweigh the cost of handing it to a worker).
+const MIN_CHUNK_TRIANGLES: usize = 16 * 1024;
+/// Below this many triangles the file is decoded on the calling thread.
+const MIN_PARALLEL_TRIANGLES: usize = 2 * MIN_CHUNK_TRIANGLES;
+
+/// One worker's share of a binary file: the distinct vertices of its triangles in first-seen
+/// order, and its triangles indexed into them.
+struct ChunkWeld {
+    vertices: Vec<[f32; 3]>,
+    triangles: Vec<[u32; 3]>,
+}
+
+fn read_f32(bytes: &[u8], offset: usize) -> f32 {
+    f32::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ])
+}
+
+/// Decodes and welds one run of 50-byte binary triangle records.
+fn weld_chunk(records: &[u8], cancelled: &AtomicBool) -> Result<ChunkWeld, StlError> {
+    let count = records.len() / 50;
+    let mut vertices: Vec<[f32; 3]> = Vec::new();
+    let mut triangles: Vec<[u32; 3]> = Vec::with_capacity(count);
+    let mut table = WeldTable::with_capacity(count / 2 + 8);
+    for (i, record) in records.chunks_exact(50).enumerate() {
+        // Checked every few thousand triangles (not per byte) so a cancel lands promptly on a
+        // multi-million-triangle file without adding measurable overhead to the parse.
+        if i % 4096 == 0 && cancelled.load(Ordering::Relaxed) {
+            return Err(StlError::Cancelled);
+        }
+        // Skip the 12-byte facet normal; then three vertices of three f32; the 2-byte attribute
+        // byte count after them is unused.
+        let mut indices = [0u32; 3];
+        for (k, slot) in indices.iter_mut().enumerate() {
+            let base = 12 + 12 * k;
+            let v = [
+                read_f32(record, base),
+                read_f32(record, base + 4),
+                read_f32(record, base + 8),
+            ];
+            *slot = table.index_of(&mut vertices, v);
+        }
+        triangles.push(indices);
+    }
+    Ok(ChunkWeld {
+        vertices,
+        triangles,
+    })
+}
+
 fn parse_binary(bytes: &[u8], cancelled: &AtomicBool) -> Result<TriangleMesh, StlError> {
-    let mut cursor = std::io::Cursor::new(&bytes[80..]);
-    let triangle_count = cursor
-        .read_u32::<LittleEndian>()
-        .map_err(|e| StlError::Malformed(e.to_string()))?;
+    let triangle_count = u32::from_le_bytes([bytes[80], bytes[81], bytes[82], bytes[83]]);
 
     // The header's triangle count is attacker-controlled and read before any of the triangle
     // data it claims to describe — trusting it for `Vec::with_capacity` lets a tiny file request
@@ -104,40 +155,60 @@ fn parse_binary(bytes: &[u8], cancelled: &AtomicBool) -> Result<TriangleMesh, St
             "no triangles found in binary STL".to_string(),
         ));
     }
+    let records = &bytes[84..84 + expected_data_len];
+    let triangle_count = triangle_count as usize;
 
-    let mut vertices: Vec<[f32; 3]> = Vec::new();
-    let mut triangles: Vec<[u32; 3]> = Vec::with_capacity(triangle_count as usize);
-    let mut index_of: HashMap<[u32; 3], u32> = HashMap::new();
-
-    for i in 0..triangle_count {
-        // Checked once per triangle (not per byte) so a cancel lands promptly on a
-        // multi-million-triangle file without adding measurable overhead to the parse.
-        if i.is_multiple_of(4096) && cancelled.load(Ordering::Relaxed) {
-            return Err(StlError::Cancelled);
-        }
-        // Skip the facet normal (3 f32).
-        for _ in 0..3 {
-            cursor
-                .read_f32::<LittleEndian>()
-                .map_err(|e| StlError::Malformed(e.to_string()))?;
-        }
-        let mut tri_indices = [0u32; 3];
-        for slot in &mut tri_indices {
-            let mut v = [0.0f32; 3];
-            for c in &mut v {
-                *c = cursor
-                    .read_f32::<LittleEndian>()
-                    .map_err(|e| StlError::Malformed(e.to_string()))?;
-            }
-            *slot = weld_vertex(&mut vertices, &mut index_of, v);
-        }
-        // Attribute byte count (2 bytes), unused.
-        cursor
-            .read_u16::<LittleEndian>()
-            .map_err(|e| StlError::Malformed(e.to_string()))?;
-        triangles.push(tri_indices);
+    // Small file: one chunk, which already is the whole mesh.
+    if !parallel::worth_parallel_over(triangle_count, MIN_PARALLEL_TRIANGLES) {
+        let whole = weld_chunk(records, cancelled)?;
+        return Ok(TriangleMesh {
+            vertices: whole.vertices,
+            triangles: whole.triangles,
+        });
     }
 
+    // Large file: every worker decodes and welds its own run of triangles against a small,
+    // cache-friendly table; the runs are then merged in file order, so the vertex numbering is
+    // exactly the first-appearance numbering a single pass would give (a vertex first seen in
+    // chunk k is numbered after every vertex first seen in an earlier chunk, in its own chunk's
+    // first-seen order). Only the vertices (about a sixth of the lookups) go through the merge.
+    let chunk_triangles = parallel::balanced_chunk_len(triangle_count, MIN_CHUNK_TRIANGLES);
+    let chunks: Vec<ChunkWeld> = parallel::install(|| {
+        records
+            .par_chunks(chunk_triangles * 50)
+            .map(|run| weld_chunk(run, cancelled))
+            .collect::<Result<Vec<_>, _>>()
+    })?;
+
+    let total_local: usize = chunks.iter().map(|c| c.vertices.len()).sum();
+    let mut table = WeldTable::with_capacity(total_local);
+    let mut vertices: Vec<[f32; 3]> = Vec::with_capacity(total_local);
+    let mut remaps: Vec<Vec<u32>> = Vec::with_capacity(chunks.len());
+    for chunk in &chunks {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(StlError::Cancelled);
+        }
+        remaps.push(
+            chunk
+                .vertices
+                .iter()
+                .map(|v| table.index_of(&mut vertices, *v))
+                .collect(),
+        );
+    }
+    vertices.shrink_to_fit();
+
+    let mut triangles: Vec<[u32; 3]> = vec![[0; 3]; triangle_count];
+    parallel::install(|| {
+        triangles
+            .par_chunks_mut(chunk_triangles)
+            .zip(chunks.par_iter().zip(remaps.par_iter()))
+            .for_each(|(out, (chunk, remap))| {
+                for (slot, local) in out.iter_mut().zip(&chunk.triangles) {
+                    *slot = local.map(|i| remap[i as usize]);
+                }
+            });
+    });
     Ok(TriangleMesh {
         vertices,
         triangles,
@@ -148,7 +219,7 @@ fn parse_ascii(bytes: &[u8], cancelled: &AtomicBool) -> Result<TriangleMesh, Stl
     let reader = BufReader::new(bytes);
     let mut vertices: Vec<[f32; 3]> = Vec::new();
     let mut triangles: Vec<[u32; 3]> = Vec::new();
-    let mut index_of: HashMap<[u32; 3], u32> = HashMap::new();
+    let mut table = WeldTable::with_capacity(1024);
     let mut current: Vec<u32> = Vec::new();
 
     for (line_no, line) in reader.lines().enumerate() {
@@ -170,11 +241,7 @@ fn parse_ascii(bytes: &[u8], cancelled: &AtomicBool) -> Result<TriangleMesh, Stl
                     "vertex line did not have 3 coordinates: {trimmed}"
                 )));
             }
-            let idx = weld_vertex(
-                &mut vertices,
-                &mut index_of,
-                [coords[0], coords[1], coords[2]],
-            );
+            let idx = table.index_of(&mut vertices, [coords[0], coords[1], coords[2]]);
             current.push(idx);
         } else if trimmed.starts_with("endfacet") {
             if current.len() != 3 {
@@ -200,24 +267,6 @@ fn parse_ascii(bytes: &[u8], cancelled: &AtomicBool) -> Result<TriangleMesh, Stl
     })
 }
 
-/// Welds a vertex position to an existing index if an (bit-identical) vertex already exists,
-/// so triangles sharing an edge in the source file actually share indices — required for the
-/// watertight check's edge-adjacency counting to work at all.
-fn weld_vertex(
-    vertices: &mut Vec<[f32; 3]>,
-    index_of: &mut HashMap<[u32; 3], u32>,
-    v: [f32; 3],
-) -> u32 {
-    let key = [v[0].to_bits(), v[1].to_bits(), v[2].to_bits()];
-    if let Some(&idx) = index_of.get(&key) {
-        return idx;
-    }
-    let idx = vertices.len() as u32;
-    vertices.push(v);
-    index_of.insert(key, idx);
-    idx
-}
-
 /// TOR-01-fYqRRO5: a file extension this importer supports. Only `.stl` for now — STEP has no
 /// parser yet (see this epic's Context in the implementation plan).
 pub fn is_supported_extension(path: &Path) -> bool {
@@ -227,25 +276,66 @@ pub fn is_supported_extension(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Triangles formatted per worker task when writing.
+const WRITE_CHUNK_TRIANGLES: usize = 4096;
+
+/// The ASCII text of `triangles` (appended to `out`), one `facet` block each, exactly as `write`
+/// puts them in the file.
+fn format_facets(mesh: &TriangleMesh, triangles: &[[u32; 3]], out: &mut Vec<u8>) {
+    use std::io::Write;
+    out.reserve(triangles.len() * 230);
+    for tri in triangles {
+        let [a, b, c] = tri.map(|i| mesh.vertices[i as usize]);
+        // Writing into a `Vec` cannot fail.
+        let _ = write!(
+            out,
+            "facet normal 0 0 0\n  outer loop\n    vertex {} {} {}\n    vertex {} {} {}\n    vertex {} {} {}\n  endloop\nendfacet\n",
+            a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]
+        );
+    }
+}
+
 /// Writes `mesh` out as an ASCII STL — the inverse of `parse`. Needed so a mesh that only ever
 /// existed in memory (the imported geometry) can be handed to `snappyHexMesh` as a
 /// `constant/triSurface/*.stl` file.
+///
+/// The file is written through a large buffer (one write per megabyte, not one per line), and
+/// the triangles' text is formatted by the worker threads a wave of chunks at a time and
+/// written in order, so the bytes are exactly those of a single-threaded write and memory stays
+/// bounded however large the mesh.
 pub fn write(mesh: &TriangleMesh, path: &Path) -> Result<(), StlError> {
     use std::io::Write;
-    let mut out = std::fs::File::create(path).map_err(|e| StlError::Io(e.to_string()))?;
-    writeln!(out, "solid geometry").map_err(|e| StlError::Io(e.to_string()))?;
-    for tri in &mesh.triangles {
-        let [a, b, c] = tri.map(|i| mesh.vertices[i as usize]);
-        writeln!(out, "facet normal 0 0 0").map_err(|e| StlError::Io(e.to_string()))?;
-        writeln!(out, "  outer loop").map_err(|e| StlError::Io(e.to_string()))?;
-        for v in [a, b, c] {
-            writeln!(out, "    vertex {} {} {}", v[0], v[1], v[2])
-                .map_err(|e| StlError::Io(e.to_string()))?;
+    let io = |e: std::io::Error| StlError::Io(e.to_string());
+    let file = std::fs::File::create(path).map_err(io)?;
+    let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
+    out.write_all(b"solid geometry\n").map_err(io)?;
+    if parallel::worth_parallel_over(mesh.triangles.len(), 2 * WRITE_CHUNK_TRIANGLES) {
+        let wave = WRITE_CHUNK_TRIANGLES * parallel::thread_count() * 2;
+        for triangles in mesh.triangles.chunks(wave) {
+            let texts: Vec<Vec<u8>> = parallel::install(|| {
+                triangles
+                    .par_chunks(WRITE_CHUNK_TRIANGLES)
+                    .map(|chunk| {
+                        let mut text = Vec::new();
+                        format_facets(mesh, chunk, &mut text);
+                        text
+                    })
+                    .collect()
+            });
+            for text in texts {
+                out.write_all(&text).map_err(io)?;
+            }
         }
-        writeln!(out, "  endloop").map_err(|e| StlError::Io(e.to_string()))?;
-        writeln!(out, "endfacet").map_err(|e| StlError::Io(e.to_string()))?;
+    } else {
+        let mut text = Vec::new();
+        for chunk in mesh.triangles.chunks(WRITE_CHUNK_TRIANGLES) {
+            text.clear();
+            format_facets(mesh, chunk, &mut text);
+            out.write_all(&text).map_err(io)?;
+        }
     }
-    writeln!(out, "endsolid geometry").map_err(|e| StlError::Io(e.to_string()))?;
+    out.write_all(b"endsolid geometry\n").map_err(io)?;
+    out.flush().map_err(io)?;
     Ok(())
 }
 
@@ -447,5 +537,108 @@ endsolid bad
 
         assert_eq!(read_back.triangles.len(), 1);
         assert_eq!(read_back.vertices.len(), 3);
+    }
+
+    /// The single-pass first-appearance welding the parallel decoder must reproduce exactly.
+    fn reference_weld(bytes: &[u8]) -> TriangleMesh {
+        let count = u32::from_le_bytes([bytes[80], bytes[81], bytes[82], bytes[83]]) as usize;
+        let mut index: std::collections::HashMap<[u32; 3], u32> = std::collections::HashMap::new();
+        let mut vertices = Vec::new();
+        let mut triangles = Vec::new();
+        for record in bytes[84..84 + count * 50].chunks_exact(50) {
+            let mut tri = [0u32; 3];
+            for (k, slot) in tri.iter_mut().enumerate() {
+                let base = 12 + 12 * k;
+                let v = [
+                    read_f32(record, base),
+                    read_f32(record, base + 4),
+                    read_f32(record, base + 8),
+                ];
+                let key = v.map(f32::to_bits);
+                *slot = *index.entry(key).or_insert_with(|| {
+                    vertices.push(v);
+                    (vertices.len() - 1) as u32
+                });
+            }
+            triangles.push(tri);
+        }
+        TriangleMesh {
+            vertices,
+            triangles,
+        }
+    }
+
+    /// The parallel binary decoder (chunked weld + ordered merge) gives exactly the mesh a
+    /// single pass gives, bit for bit — including vertices shared across chunk boundaries and
+    /// a negative zero, which is a different vertex from a positive one.
+    #[test]
+    fn test_parallel_binary_parse_matches_the_single_pass_weld() {
+        let mut mesh = crate::fixtures::uv_sphere(170, 340);
+        assert!(mesh.triangles.len() > 2 * MIN_PARALLEL_TRIANGLES);
+        let negative_zero = mesh.vertices.len() as u32;
+        mesh.vertices.push([-0.0, 0.0, 0.0]);
+        mesh.vertices.push([0.0, 0.0, 0.0]);
+        let last = mesh.triangles.len();
+        mesh.triangles.push([negative_zero, negative_zero + 1, 0]);
+        mesh.triangles.push([negative_zero + 1, negative_zero, 1]);
+        assert_eq!(mesh.triangles.len(), last + 2);
+        let bytes = crate::fixtures::binary_stl_bytes(&mesh);
+        let expected = reference_weld(&bytes);
+        let parsed = parse_bytes(&bytes).unwrap();
+        assert_eq!(parsed.triangles, expected.triangles);
+        let bits = |m: &TriangleMesh| -> Vec<[u32; 3]> {
+            m.vertices.iter().map(|v| v.map(f32::to_bits)).collect()
+        };
+        assert_eq!(bits(&parsed), bits(&expected));
+    }
+
+    #[test]
+    fn test_parallel_binary_parse_honours_cancellation() {
+        let mesh = crate::fixtures::uv_sphere(120, 200);
+        let bytes = crate::fixtures::binary_stl_bytes(&mesh);
+        let cancelled = AtomicBool::new(true);
+        assert!(matches!(
+            parse_bytes_cancelable(&bytes, &cancelled),
+            Err(StlError::Cancelled)
+        ));
+    }
+
+    /// The buffered, parallel-formatted writer produces the same text a line-per-write
+    /// formatter does, in both the small (serial) and large (parallel) regimes.
+    #[test]
+    fn test_write_output_is_byte_identical_to_the_reference_text() {
+        for (lat, lon) in [(4, 5), (60, 120)] {
+            let mesh = crate::fixtures::uv_sphere(lat, lon);
+            let mut expected = String::from("solid geometry\n");
+            for tri in &mesh.triangles {
+                let [a, b, c] = tri.map(|i| mesh.vertices[i as usize]);
+                expected.push_str(&format!(
+                    "facet normal 0 0 0\n  outer loop\n    vertex {} {} {}\n    vertex {} {} {}\n    vertex {} {} {}\n  endloop\nendfacet\n",
+                    a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]
+                ));
+            }
+            expected.push_str("endsolid geometry\n");
+            let path = std::env::temp_dir().join(format!(
+                "stokesfoam-write-identical-{}-{lat}.stl",
+                std::process::id()
+            ));
+            write(&mesh, &path).unwrap();
+            let written = std::fs::read_to_string(&path).unwrap();
+            let _ = std::fs::remove_file(&path);
+            assert!(written == expected, "{lat}x{lon}: text differs");
+        }
+    }
+
+    /// GEO-01 budget: a 1M-triangle binary STL loads in under 3 s (the release build does it
+    /// in a small fraction of that). Run with `cargo test --release -p geometry -- --ignored`.
+    #[test]
+    #[ignore = "timing test for release builds: 1M-triangle STL"]
+    fn test_geo_01_one_million_triangle_binary_stl_loads_under_three_seconds() {
+        let bytes = crate::fixtures::binary_stl_bytes(&crate::fixtures::uv_sphere(708, 708));
+        let start = std::time::Instant::now();
+        let mesh = parse_bytes(&bytes).unwrap();
+        let elapsed = start.elapsed();
+        assert!(mesh.triangles.len() >= 990_000);
+        assert!(elapsed.as_secs_f64() < 3.0, "load took {elapsed:?}");
     }
 }

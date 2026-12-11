@@ -63,32 +63,75 @@ fn distance_squared(a: [f64; 3], b: [f64; 3]) -> f64 {
     dx * dx + dy * dy + dz * dz
 }
 
-/// A linear scan, not an accelerated spatial lookup — documented as acceptable for this
-/// epic's scale; a real large mesh's lookup performance is a later concern no TOR raises.
-/// `total_cmp` keeps a NaN distance from panicking (the mesh loader already rejects
-/// non-finite points, so none should reach here).
+/// The cell whose centre is nearest `point` (the first of several equally near). A linear scan
+/// split across the worker threads for a large mesh — a million-cell query takes a few
+/// milliseconds, and 10 million cells stay inside UIX-35's 200 ms. `total_cmp` keeps a NaN
+/// distance from panicking (the mesh loader already rejects non-finite points, so none should
+/// reach here).
 pub fn nearest_cell(point: [f64; 3], cell_centers: &[[f64; 3]]) -> Option<usize> {
-    cell_centers
-        .iter()
-        .enumerate()
-        .min_by(|(_, a), (_, b)| {
-            distance_squared(point, **a).total_cmp(&distance_squared(point, **b))
+    use parallel::prelude::*;
+    /// The nearer of two `(distance², index)` candidates; equal distances keep the lower index,
+    /// which is the element a serial `min_by` returns, so the answer does not depend on how the
+    /// cells are split between threads.
+    fn nearer(a: (f64, usize), b: (f64, usize)) -> (f64, usize) {
+        match a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)) {
+            std::cmp::Ordering::Greater => b,
+            _ => a,
+        }
+    }
+    let scan = |first: usize, centers: &[[f64; 3]]| -> Option<(f64, usize)> {
+        centers
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (distance_squared(point, *c), first + i))
+            .reduce(nearer)
+    };
+    let best = if parallel::worth_parallel(cell_centers.len()) {
+        let chunk = parallel::balanced_chunk_len(cell_centers.len(), 4096);
+        parallel::install(|| {
+            cell_centers
+                .par_chunks(chunk)
+                .enumerate()
+                .filter_map(|(k, centers)| scan(k * chunk, centers))
+                .reduce_with(nearer)
         })
-        .map(|(i, _)| i)
+    } else {
+        scan(0, cell_centers)
+    };
+    best.map(|(_, i)| i)
 }
 
 /// The axis-aligned bounding box (`min`, `max`) of `points`; `None` for no points.
 pub fn bounds(points: &[[f64; 3]]) -> Option<([f64; 3], [f64; 3])> {
+    use parallel::prelude::*;
     let first = *points.first()?;
-    let mut min = first;
-    let mut max = first;
-    for p in points {
-        for i in 0..3 {
-            min[i] = min[i].min(p[i]);
-            max[i] = max[i].max(p[i]);
+    let fold = |chunk: &[[f64; 3]]| {
+        let (mut min, mut max) = (first, first);
+        for p in chunk {
+            for i in 0..3 {
+                min[i] = min[i].min(p[i]);
+                max[i] = max[i].max(p[i]);
+            }
         }
+        (min, max)
+    };
+    // A min/max reduction is the same in any grouping.
+    if parallel::worth_parallel(points.len()) {
+        let chunk = parallel::balanced_chunk_len(points.len(), 8192);
+        Some(parallel::install(|| {
+            points.par_chunks(chunk).map(fold).reduce(
+                || (first, first),
+                |(amin, amax), (bmin, bmax)| {
+                    (
+                        [0, 1, 2].map(|i| amin[i].min(bmin[i])),
+                        [0, 1, 2].map(|i| amax[i].max(bmax[i])),
+                    )
+                },
+            )
+        }))
+    } else {
+        Some(fold(points))
     }
-    Some((min, max))
 }
 
 /// Whether `point` lies within the box (`min`, `max`), allowing `tolerance` on every side.

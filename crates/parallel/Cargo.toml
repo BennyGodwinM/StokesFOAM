@@ -1,0 +1,9 @@
+[package]
+name = "parallel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The one place StokesFOAM decides how many worker threads data-parallel work may use."
+
+[dependencies]
+rayon = "1"

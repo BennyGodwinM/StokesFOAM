@@ -48,6 +48,64 @@ fn parse_value(text: &str) -> Result<FieldValue, PostProcessingError> {
 }
 
 pub fn parse_field_file(text: &str) -> Result<FieldData, PostProcessingError> {
+    match parse_nonuniform_fast(text) {
+        Some(values) => Ok(FieldData::NonUniform(values)),
+        None => parse_field_file_reference(text),
+    }
+}
+
+/// One value line of a `nonuniform` list: a scalar, or `(x y z)`.
+fn parse_value_line(line: &str) -> Result<FieldValue, PostProcessingError> {
+    let line = line.trim();
+    if let Some(inner) = line.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        let mut vector = [0.0_f64; 3];
+        let mut found = 0;
+        for token in inner.split_whitespace() {
+            if let Ok(value) = token.parse::<f64>() {
+                if found < 3 {
+                    vector[found] = value;
+                }
+                found += 1;
+            }
+        }
+        if found != 3 {
+            return Err(PostProcessingError::Incomplete);
+        }
+        Ok(FieldValue::Vector(vector))
+    } else {
+        line.parse::<f64>()
+            .map(FieldValue::Scalar)
+            .map_err(|_| PostProcessingError::Incomplete)
+    }
+}
+
+/// The values of a `nonuniform` `internalField`, for the layout OpenFOAM writes, read straight
+/// from the text (no copies) on the worker threads. `None` for anything else — a `uniform`
+/// field, a comment between the keywords or inside the list, a bad line or a wrong count — so
+/// the reference reader (`parse_field_file_reference`) decides, with its own errors.
+fn parse_nonuniform_fast(text: &str) -> Option<Vec<FieldValue>> {
+    // The first `internalField` outside a `//` comment.
+    let mut offset = 0;
+    let mut at = None;
+    for line in text.split('\n') {
+        let visible = line.find("//").map_or(line, |i| &line[..i]);
+        if let Some(i) = visible.find("internalField") {
+            at = Some(offset + i + "internalField".len());
+            break;
+        }
+        offset += line.len() + 1;
+    }
+    let rest = text[at?..].trim_start();
+    let after = rest.strip_prefix("nonuniform")?;
+    let (count, body) = crate::list_parse::list_body_raw(after)?;
+    let values = crate::list_parse::par_map_lines(body, parse_value_line)
+        .ok()
+        .flatten()?;
+    (values.len() == count).then_some(values)
+}
+
+/// The reference reader for `parse_field_file`: the whole text is comment-stripped first.
+fn parse_field_file_reference(text: &str) -> Result<FieldData, PostProcessingError> {
     let cleaned = strip_comments(text);
     let idx = cleaned
         .find("internalField")
@@ -119,25 +177,49 @@ impl ResultFields {
     /// Every field's per-cell scalar values, `None` if the field is absent, not scalar, or has
     /// fewer than `cell_count` values.
     pub fn scalar_values(&self, name: &str, cell_count: usize) -> Option<Vec<f64>> {
-        let data = self.fields.get(name)?;
-        (0..cell_count)
-            .map(|i| match data.value_at(i)? {
-                FieldValue::Scalar(v) => Some(v),
-                FieldValue::Vector(_) => None,
-            })
-            .collect()
+        let scalar = |v: &FieldValue| match v {
+            FieldValue::Scalar(v) => Some(*v),
+            FieldValue::Vector(_) => None,
+        };
+        self.per_cell(name, cell_count, scalar)
     }
 
     /// Every field's per-cell vector values, `None` if the field is absent, not a vector, or has
     /// fewer than `cell_count` values.
     pub fn vector_values(&self, name: &str, cell_count: usize) -> Option<Vec<[f64; 3]>> {
-        let data = self.fields.get(name)?;
-        (0..cell_count)
-            .map(|i| match data.value_at(i)? {
-                FieldValue::Vector(v) => Some(v),
-                FieldValue::Scalar(_) => None,
-            })
-            .collect()
+        let vector = |v: &FieldValue| match v {
+            FieldValue::Vector(v) => Some(*v),
+            FieldValue::Scalar(_) => None,
+        };
+        self.per_cell(name, cell_count, vector)
+    }
+
+    /// The first `cell_count` values of field `name`, each read by `pick` (`None` when the field
+    /// is absent, has fewer values, or a value is not of the wanted type) — on the worker
+    /// threads for a large field, since this copies tens of millions of values for a big case.
+    fn per_cell<T: Copy + Send + Sync>(
+        &self,
+        name: &str,
+        cell_count: usize,
+        pick: impl Fn(&FieldValue) -> Option<T> + Sync,
+    ) -> Option<Vec<T>> {
+        use parallel::prelude::*;
+        match self.fields.get(name)? {
+            FieldData::Uniform(value) => {
+                if cell_count == 0 {
+                    return Some(Vec::new());
+                }
+                Some(vec![pick(value)?; cell_count])
+            }
+            FieldData::NonUniform(values) => {
+                let values = values.get(..cell_count)?;
+                if parallel::worth_parallel(values.len()) {
+                    parallel::install(|| values.par_iter().map(&pick).collect())
+                } else {
+                    values.iter().map(&pick).collect()
+                }
+            }
+        }
     }
 
     /// The unit label `name` was read with.
@@ -797,5 +879,37 @@ internalField   nonuniform List<vector>
             other => panic!("expected the compressed refusal, got {other:?}"),
         }
         let _ = std::fs::remove_dir_all(&case_dir);
+    }
+
+    /// The fast reader and the reference reader agree on well-formed, commented, short-count,
+    /// bad-line and uniform fields, for lists large enough to be read in parallel.
+    #[test]
+    fn test_fast_field_reader_agrees_with_the_reference_reader() {
+        let header = "FoamFile\n{\n    version 2.0;\n    format ascii;\n    class volScalarField;\n    object p;\n}\n// c\ndimensions [0 2 -2 0 0 0 0];\n";
+        let scalars: String = (0..50_000).map(|i| format!("{}.{}\n", i, i % 7)).collect();
+        let vectors: String = (0..50_000)
+            .map(|i| format!("({}.5 -{} 1e-3)\n", i, i % 9))
+            .collect();
+        let cases = [
+            format!("{header}internalField   nonuniform List<scalar>\n50000\n(\n{scalars})\n;\n"),
+            format!("{header}internalField   nonuniform List<vector>\n50000\n(\n{vectors})\n;\n"),
+            // A comment inside the list sends it to the reference reader.
+            format!(
+                "{header}internalField nonuniform List<scalar>\n3\n(\n1.0 // one\n2.0\n3.0\n)\n;\n"
+            ),
+            // Wrong count, bad line, uniform, missing keyword.
+            format!("{header}internalField nonuniform List<scalar>\n4\n(\n1\n2\n3\n)\n;\n"),
+            format!("{header}internalField nonuniform List<scalar>\n3\n(\n1\nx\n3\n)\n;\n"),
+            format!("{header}internalField uniform (1 2 3);\n"),
+            format!("{header}boundaryField {{}}\n"),
+        ];
+        for text in &cases {
+            assert_eq!(
+                parse_field_file(text),
+                parse_field_file_reference(text),
+                "first 120 chars: {:?}",
+                &text[..120.min(text.len())]
+            );
+        }
     }
 }
