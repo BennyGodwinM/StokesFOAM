@@ -480,62 +480,87 @@ impl ParaViewSettings {
         let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let mut close_id = None;
         modal::backdrop(ctx, "paraview_settings_backdrop");
-        modal::dialog_window(SETTINGS_TITLE).show(ctx, |ui| {
-            ui.set_max_width(760.0);
-            ui.heading(SETTINGS_TITLE);
-            ui.label(
-                "Choose the ParaView that \"Open in ParaView\", VTK/CGNS export and image \
-                 rendering use. ParaView is a separate program you install yourself; StokesFOAM \
-                 starts it and never includes it.",
-            );
-            ui.add_space(6.0);
-            download = self.render_states(ui, &mut order);
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                let busy = self.is_busy();
-                let add = |ui: &mut egui::Ui, label: &str, tip: &str| {
-                    crate::widgets::skippable::add_enabled_skippable(
-                        ui,
-                        !busy,
-                        egui::Button::new(label),
+        modal::dialog_window(SETTINGS_TITLE)
+            .title_bar(false)
+            .show(ctx, |ui| {
+                use crate::widgets::kit::{self, ButtonKind};
+                ui.set_max_width(760.0);
+                // The title shows once: in the dialog's own header, not a window bar as well.
+                kit::dialog_header(ui, "Post-processor", SETTINGS_TITLE);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(
+                            "Choose the ParaView that \"Open in ParaView\", VTK/CGNS export and \
+                             image rendering use. ParaView is a separate program you install \
+                             yourself; StokesFOAM starts it and never includes it.",
+                        )
+                        .color(crate::theme::color32(
+                            crate::theme::tokens_for(ui.visuals()).mid,
+                        )),
                     )
-                    .on_hover_text(tip)
-                };
-                let b = add(
-                    ui,
-                    BROWSE_LABEL,
-                    "Add a ParaView that was not found: choose paraview.exe, its bin folder, or \
-                     a paraview program under \\\\wsl.localhost\\<distribution>\\.",
+                    .wrap(),
                 );
-                let r = add(ui, REFRESH_LABEL, "Look for ParaView installations again.");
-                let v = add(
-                    ui,
-                    VERIFY_LABEL,
-                    "Run the selected ParaView's version check and list what it can do.",
-                );
-                let s = add(ui, SAVE_LABEL, "Use the selected ParaView from now on.");
-                let c = ui
-                    .button(CLOSE_LABEL)
-                    .on_hover_text("Close without changing the choice (Escape).");
-                for busy_button in [&b, &r, &v, &s] {
-                    crate::widgets::skippable::hand_focus_to(busy_button, &c);
-                }
-                order.extend([b.id, r.id, v.id, s.id, c.id]);
-                close_id = Some(c.id);
-                if self.needs_initial_focus {
-                    if c.has_focus() {
-                        self.needs_initial_focus = false;
-                    } else {
-                        c.request_focus();
+                ui.add_space(crate::theme::space::S);
+                download = self.render_states(ui, &mut order);
+                ui.add_space(crate::theme::space::M);
+                kit::hairline(ui);
+                ui.add_space(crate::theme::space::S);
+                ui.horizontal(|ui| {
+                    let busy = self.is_busy();
+                    let add = |ui: &mut egui::Ui, kind: ButtonKind, label: &str, tip: &str| {
+                        kit::skippable_button(ui, kind, label, !busy).on_hover_text(tip)
+                    };
+                    let b = add(
+                        ui,
+                        ButtonKind::Secondary,
+                        BROWSE_LABEL,
+                        "Add a ParaView that was not found: choose paraview.exe, its bin folder, \
+                         or a paraview program under \\\\wsl.localhost\\<distribution>\\.",
+                    );
+                    let r = add(
+                        ui,
+                        ButtonKind::Tertiary,
+                        REFRESH_LABEL,
+                        "Look for ParaView installations again.",
+                    );
+                    let v = add(
+                        ui,
+                        ButtonKind::Tertiary,
+                        VERIFY_LABEL,
+                        "Run the selected ParaView's version check and list what it can do.",
+                    );
+                    let (c, s) = ui
+                        .with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let s = add(
+                                ui,
+                                ButtonKind::Primary,
+                                SAVE_LABEL,
+                                "Use the selected ParaView from now on.",
+                            );
+                            let c = kit::secondary_button(ui, CLOSE_LABEL)
+                                .on_hover_text("Close without changing the choice (Escape).");
+                            (c, s)
+                        })
+                        .inner;
+                    for busy_button in [&b, &r, &v, &s] {
+                        crate::widgets::skippable::hand_focus_to(busy_button, &c);
                     }
-                }
-                browse |= b.clicked();
-                refresh |= r.clicked();
-                verify |= v.clicked();
-                save |= s.clicked();
-                close |= c.clicked();
+                    order.extend([b.id, r.id, v.id, c.id, s.id]);
+                    close_id = Some(c.id);
+                    if self.needs_initial_focus {
+                        if c.has_focus() {
+                            self.needs_initial_focus = false;
+                        } else {
+                            c.request_focus();
+                        }
+                    }
+                    browse |= b.clicked();
+                    refresh |= r.clicked();
+                    verify |= v.clicked();
+                    save |= s.clicked();
+                    close |= c.clicked();
+                });
             });
-        });
         self.modal_focus.cycle(ctx, &order);
         if let Some(close_id) = close_id {
             if ctx.memory(|m| m.focused()).is_none() {
