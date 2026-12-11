@@ -144,6 +144,9 @@ struct RowView {
     suppress_offered: bool,
     /// `Ok` enables "Roll back to here"; `Err` is the reason shown in text.
     roll_back: Result<(), String>,
+    /// On a suppressed row: the suppressed change that must be restored first, because this
+    /// one uses a patch only that change creates.
+    restore_blocked_by: Option<u64>,
 }
 
 #[derive(Debug, Default)]
@@ -228,6 +231,11 @@ fn compute_row_view(log: &ChangeLog, running: Option<&str>, id: u64) -> RowView 
         suppress_text: verdict.text(),
         suppress_offered,
         roll_back: log.can_roll_back_to(id, running),
+        restore_blocked_by: if suppressed {
+            log.restore_blocker(id)
+        } else {
+            None
+        },
     }
 }
 
@@ -458,8 +466,13 @@ fn row_ui(ui: &mut egui::Ui, input: &RowInput) -> RowOutput {
                                 ui,
                                 RowControl::Restore,
                                 RESTORE_BUTTON,
-                                enabled_by_job,
-                                format!("Bring change #{id} back into the case"),
+                                enabled_by_job && view.restore_blocked_by.is_none(),
+                                match view.restore_blocked_by {
+                                    Some(creator) => {
+                                        crate::history_actions::restore_blocked_text(id, creator)
+                                    }
+                                    None => format!("Bring change #{id} back into the case"),
+                                },
                             );
                         } else if view.suppress_offered {
                             add(

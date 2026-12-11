@@ -214,6 +214,12 @@ fn check(request: &HistoryRequest, log: &ChangeLog) -> Result<(), ErrorBanner> {
             if !log.is_suppressed(*id) {
                 return refuse("it is not suppressed".into());
             }
+            if let Some(creator) = log.restore_blocker(*id) {
+                return refuse(format!(
+                    "it uses a patch that suppressed change #{creator} creates; restore change \
+                     #{creator} first"
+                ));
+            }
             Ok(())
         }
         HistoryRequest::RollBack { id } => log
@@ -527,6 +533,14 @@ fn perform(
             })
         }
     }
+}
+
+/// Why change `id` cannot be restored yet, and what to do: the Restore button's hover text.
+pub fn restore_blocked_text(id: u64, creator: u64) -> String {
+    format!(
+        "Change #{id} uses a patch that suppressed change #{creator} creates. \
+         Restore change #{creator} first, then restore #{id}."
+    )
 }
 
 fn capitalised(text: &str) -> String {
