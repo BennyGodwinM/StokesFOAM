@@ -77,14 +77,15 @@ fn dominant_axis(d: [f64; 3]) -> Option<usize> {
 /// is dominant along that axis. An unresolved axis is a one-cell-thick (2D/1D) direction.
 pub fn resolved_axes(poly_mesh: &PolyMesh) -> [bool; 3] {
     use parallel::prelude::*;
-    let scan = |first: usize, chunk: &[Vec<usize>]| -> [bool; 3] {
+    let rows = &poly_mesh.cell_neighbours;
+    let scan = |cells: std::ops::Range<usize>| -> [bool; 3] {
         let mut resolved = [false; 3];
-        for (offset, neighbours) in chunk.iter().enumerate() {
-            let Some(c) = poly_mesh.cell_centers.get(first + offset) else {
+        for cell in cells {
+            let Some(c) = poly_mesh.cell_centers.get(cell) else {
                 continue;
             };
-            for &n in neighbours {
-                let Some(nc) = poly_mesh.cell_centers.get(n) else {
+            for &n in rows.row(cell) {
+                let Some(nc) = poly_mesh.cell_centers.get(n as usize) else {
                     continue;
                 };
                 if let Some(axis) = dominant_axis([nc[0] - c[0], nc[1] - c[1], nc[2] - c[2]]) {
@@ -95,21 +96,21 @@ pub fn resolved_axes(poly_mesh: &PolyMesh) -> [bool; 3] {
         resolved
     };
     // An OR over cells is the same in any grouping.
-    if parallel::worth_parallel(poly_mesh.cell_neighbours.len()) {
-        let chunk = parallel::balanced_chunk_len(poly_mesh.cell_neighbours.len(), 4096);
+    let cells = rows.len();
+    if parallel::worth_parallel(cells) {
+        let chunk = parallel::balanced_chunk_len(cells, 4096);
         parallel::install(|| {
-            poly_mesh
-                .cell_neighbours
-                .par_chunks(chunk)
-                .enumerate()
-                .map(|(k, cells)| scan(k * chunk, cells))
+            (0..cells)
+                .into_par_iter()
+                .step_by(chunk)
+                .map(|first| scan(first..(first + chunk).min(cells)))
                 .reduce(
                     || [false; 3],
                     |a, b| [a[0] || b[0], a[1] || b[1], a[2] || b[2]],
                 )
         })
     } else {
-        scan(0, &poly_mesh.cell_neighbours)
+        scan(0..cells)
     }
 }
 
@@ -128,12 +129,12 @@ fn gradient_with(
         .ok_or(GradientError::CellOutOfRange { cell })?;
     let value = value_of(cell).ok_or(GradientError::CellOutOfRange { cell })?;
     let neighbours = poly_mesh
-        .cell_neighbours
-        .get(cell)
+        .neighbours_of(cell)
         .ok_or(GradientError::CellOutOfRange { cell })?;
     let mut pos: [Option<(f64, f64)>; 3] = [None; 3];
     let mut neg: [Option<(f64, f64)>; 3] = [None; 3];
     for &n in neighbours {
+        let n = n as usize;
         let (Some(&neighbour_center), Some(neighbour_value)) =
             (poly_mesh.cell_centers.get(n), value_of(n))
         else {
@@ -248,7 +249,9 @@ pub fn velocity_jacobian(
 /// name the wall face nearest a picked point.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WallFaceSample {
-    pub patch: String,
+    /// The patch name, shared by every sample of the patch (one allocation per patch, not per
+    /// face).
+    pub patch: std::sync::Arc<str>,
     /// The face's 0-based position within its patch.
     pub index_in_patch: usize,
     pub centre: [f64; 3],
@@ -373,6 +376,8 @@ pub fn compute_derived_fields(
         let nu = nu.ok_or_else(|| NU_UNAVAILABLE.to_string())?;
         let mut samples = Vec::new();
         for (patch, faces) in &poly_mesh.wall_faces {
+            let shared: std::sync::Arc<str> = std::sync::Arc::from(patch.as_str());
+            samples.reserve(faces.len());
             for (index_in_patch, wf) in faces.iter().enumerate() {
                 let u_cell = *u.get(wf.owner_cell).ok_or_else(|| {
                     format!(
@@ -389,7 +394,7 @@ pub fn compute_derived_fields(
                     )
                 })?;
                 samples.push(WallFaceSample {
-                    patch: patch.clone(),
+                    patch: std::sync::Arc::clone(&shared),
                     index_in_patch,
                     centre: wf.centre,
                     tau_w: sample.tau_w,
@@ -566,7 +571,7 @@ mod tests {
         }
         let poly_mesh = PolyMesh {
             cell_centers: cell_centers.clone(),
-            cell_neighbours,
+            cell_neighbours: crate::poly_mesh::IndexRows::from_rows(cell_neighbours),
             wall_faces: Default::default(),
             ..Default::default()
         };
@@ -623,10 +628,12 @@ mod tests {
     fn test_gradient_is_an_error_not_zero_when_a_resolved_axis_has_no_neighbour() {
         let (mut poly_mesh, velocities) = rotation_grid_fixture(1.0);
         // Cell 0 loses both its neighbours: x and y are still resolved elsewhere in the mesh.
-        for list in poly_mesh.cell_neighbours.iter_mut() {
+        let mut rows = poly_mesh.cell_neighbours.to_nested();
+        for list in rows.iter_mut() {
             list.retain(|&n| n != 0);
         }
-        poly_mesh.cell_neighbours[0].clear();
+        rows[0].clear();
+        poly_mesh.cell_neighbours = crate::poly_mesh::IndexRows::from_rows(rows);
         let resolved = resolved_axes(&poly_mesh);
         assert_eq!(
             velocity_jacobian(0, &poly_mesh, resolved, &velocities),
@@ -634,7 +641,9 @@ mod tests {
         );
 
         let (mut poly_mesh, velocities) = rotation_grid_fixture(1.0);
-        poly_mesh.cell_neighbours[0].push(99);
+        let mut rows = poly_mesh.cell_neighbours.to_nested();
+        rows[0].push(99);
+        poly_mesh.cell_neighbours = crate::poly_mesh::IndexRows::from_rows(rows);
         assert_eq!(
             velocity_jacobian(0, &poly_mesh, [true, true, false], &velocities),
             Err(GradientError::NeighbourOutOfRange {

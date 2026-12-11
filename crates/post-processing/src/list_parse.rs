@@ -74,11 +74,95 @@ fn chunk_bounds(body: &str, target: usize) -> Vec<(usize, usize)> {
 }
 
 /// What reading one chunk of a list body produced.
-enum Chunk<T, E> {
-    Items(Vec<T>),
+enum Chunk<A, E> {
+    Items(A),
+    /// Streaming only: the chunk holds the list's closing `)` line; `A` holds the entries before
+    /// it, and nothing after it was read.
+    Closed(A),
     /// The chunk holds a `//` comment: the caller must use the reference reader.
     Comment,
     Failed(E),
+}
+
+/// Whether `line` (untrimmed) is the line that closes a list: `)` alone, after its own comment
+/// and surrounding space — as `list_body_raw` decides.
+fn is_close_line(line: &str) -> bool {
+    line.trim_start().starts_with(')') && without_comment(line).trim() == ")"
+}
+
+/// Reads the non-blank lines of `text` (trimmed) into a fresh accumulator. In whole-body mode
+/// (`streaming == false`) a `//` anywhere in the chunk makes it a `Comment` chunk, as before.
+/// In streaming mode the chunk stops at the list's closing line (`Closed`), and only the lines
+/// before it are checked for a comment.
+fn fold_chunk<A, E>(
+    text: &str,
+    streaming: bool,
+    new: &(impl Fn(usize) -> A + Sync),
+    push: &(impl Fn(&mut A, &str) -> Result<(), E> + Sync),
+) -> Chunk<A, E> {
+    if !streaming && text.as_bytes().windows(2).any(|w| w == b"//") {
+        return Chunk::Comment;
+    }
+    let mut acc = new(text.len());
+    for line in text.split('\n') {
+        if streaming {
+            if is_close_line(line) {
+                return Chunk::Closed(acc);
+            }
+            if line.contains("//") {
+                return Chunk::Comment;
+            }
+        }
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Err(e) = push(&mut acc, line) {
+            return Chunk::Failed(e);
+        }
+    }
+    Chunk::Items(acc)
+}
+
+/// `fold_chunk` over line-aligned chunks of `body`, on the worker threads for a large body; the
+/// chunks' results in body order.
+fn fold_chunks<A: Send, E: Send>(
+    body: &str,
+    streaming: bool,
+    new: impl Fn(usize) -> A + Sync,
+    push: impl Fn(&mut A, &str) -> Result<(), E> + Sync,
+) -> Vec<Chunk<A, E>> {
+    if parallel::worth_parallel_over(body.len(), MIN_PARALLEL_BYTES) {
+        let target =
+            (body.len() / (parallel::effective_thread_count() * 4)).max(MIN_PARALLEL_BYTES / 2);
+        let bounds = chunk_bounds(body, target);
+        parallel::install(|| {
+            bounds
+                .par_iter()
+                .map(|&(start, end)| fold_chunk(&body[start..end], streaming, &new, &push))
+                .collect()
+        })
+    } else {
+        vec![fold_chunk(body, streaming, &new, &push)]
+    }
+}
+
+/// The whole-body chunks' accumulators in order, or the first failing line's error (by file
+/// order), or `Ok(None)` when the body holds a `//` comment anywhere (see `par_map_lines`).
+fn merge_chunks<A, E>(chunks: Vec<Chunk<A, E>>) -> Result<Option<Vec<A>>, E> {
+    let mut parts = Vec::with_capacity(chunks.len());
+    let mut comment = false;
+    for chunk in chunks {
+        match chunk {
+            Chunk::Items(items) | Chunk::Closed(items) => parts.push(items),
+            Chunk::Comment => comment = true,
+            // A chunk before this one that had a comment would send us to the reference reader
+            // anyway, whose own error for the same line is what the caller reports.
+            Chunk::Failed(e) if !comment => return Err(e),
+            Chunk::Failed(_) => {}
+        }
+    }
+    Ok((!comment).then_some(parts))
 }
 
 /// Applies `parse` to every non-blank line of `body` (trimmed), in file order, using the worker
@@ -89,56 +173,104 @@ pub(crate) fn par_map_lines<T: Send, E: Send>(
     body: &str,
     parse: impl Fn(&str) -> Result<T, E> + Sync,
 ) -> Result<Option<Vec<T>>, E> {
-    let run = |text: &str| -> Chunk<T, E> {
-        if text.as_bytes().windows(2).any(|w| w == b"//") {
-            return Chunk::Comment;
-        }
-        let mut items = Vec::with_capacity(text.len() / 16);
-        for line in text.split('\n') {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            match parse(line) {
-                Ok(item) => items.push(item),
-                Err(e) => return Chunk::Failed(e),
-            }
-        }
-        Chunk::Items(items)
-    };
-    let chunks: Vec<Chunk<T, E>> = if parallel::worth_parallel_over(body.len(), MIN_PARALLEL_BYTES)
-    {
-        let target = (body.len() / (parallel::thread_count() * 4)).max(MIN_PARALLEL_BYTES / 2);
-        let bounds = chunk_bounds(body, target);
-        parallel::install(|| {
-            bounds
-                .par_iter()
-                .map(|&(start, end)| run(&body[start..end]))
-                .collect()
-        })
-    } else {
-        vec![run(body)]
-    };
-    let mut parts = Vec::with_capacity(chunks.len());
-    let mut comment = false;
-    for chunk in chunks {
-        match chunk {
-            Chunk::Items(items) => parts.push(items),
-            Chunk::Comment => comment = true,
-            // A chunk before this one that had a comment would send us to the reference reader
-            // anyway, whose own error for the same line is what the caller reports.
-            Chunk::Failed(e) if !comment => return Err(e),
-            Chunk::Failed(_) => {}
-        }
-    }
-    if comment {
+    let chunks = fold_chunks(
+        body,
+        false,
+        |bytes| Vec::with_capacity(bytes / 16),
+        |items: &mut Vec<T>, line| {
+            items.push(parse(line)?);
+            Ok(())
+        },
+    );
+    let Some(parts) = merge_chunks(chunks)? else {
         return Ok(None);
-    }
+    };
     let mut out = Vec::with_capacity(parts.iter().map(Vec::len).sum());
     for part in parts {
         out.extend(part);
     }
     Ok(Some(out))
+}
+
+/// A per-chunk accumulator of list entries, for lists whose entries are better stored flat than
+/// one value per line (`poly_mesh::FaceRun`: no allocation per face).
+pub(crate) trait LineFold: Send + Sized {
+    /// An empty accumulator for a chunk of about `bytes` bytes.
+    fn with_capacity(bytes: usize) -> Self;
+    /// Reads one trimmed, non-blank entry line.
+    fn push_line(&mut self, line: &str) -> Result<(), PostProcessingError>;
+}
+
+/// `read_list`, with each chunk's entries folded into an `F`: `(declared count, chunks in
+/// order)`. The same fast path and the same fallback to the reference reader.
+pub(crate) fn read_list_folded<F: LineFold>(
+    text: &str,
+) -> Result<(usize, Vec<F>), PostProcessingError> {
+    let (count, body) = list_body_raw(text).ok_or(PostProcessingError::Incomplete)?;
+    if let Some(parts) = merge_chunks(fold_chunks(body, false, F::with_capacity, F::push_line))? {
+        return Ok((count, parts));
+    }
+    let (count, cleaned) =
+        crate::poly_mesh::find_count_and_list_body(text).ok_or(PostProcessingError::Incomplete)?;
+    let parts = merge_chunks(fold_chunks(&cleaned, false, F::with_capacity, F::push_line))?
+        .ok_or(PostProcessingError::Incomplete)?;
+    Ok((count, parts))
+}
+
+/// What one streamed window of a list body gave (`fold_window`).
+pub(crate) enum Window<A> {
+    /// Every line of the window was an entry; the list goes on in the next window.
+    Open(Vec<A>),
+    /// The window holds the list's closing line; these are the entries before it.
+    Closed(Vec<A>),
+    /// A comment, an unreadable entry: the caller re-reads the file the whole-file way, so the
+    /// result (or the error) is exactly that reader's.
+    Irregular,
+}
+
+/// Folds one window of a list body (whole lines only) on the worker threads, stopping at the
+/// closing `)` line: the streamed counterpart of `read_list_folded`'s fast path.
+pub(crate) fn fold_window<A: Send>(
+    window: &str,
+    new: impl Fn(usize) -> A + Sync,
+    push: impl Fn(&mut A, &str) -> Result<(), PostProcessingError> + Sync,
+) -> Window<A> {
+    let mut parts = Vec::new();
+    for chunk in fold_chunks(window, true, new, push) {
+        match chunk {
+            Chunk::Items(items) => parts.push(items),
+            Chunk::Closed(items) => {
+                parts.push(items);
+                return Window::Closed(parts);
+            }
+            Chunk::Comment | Chunk::Failed(_) => return Window::Irregular,
+        }
+    }
+    Window::Open(parts)
+}
+
+/// Where the first list of `text` opens: `(declared count, byte offset of the line after the
+/// `(` line)` — the start `list_body_raw` gives, without needing the list to be closed (a
+/// streamed reader has only the head of the file).
+pub(crate) fn list_open(text: &str) -> Option<(usize, usize)> {
+    let mut lines = text.split('\n');
+    let mut pos = 0usize;
+    let mut line = lines.next()?;
+    loop {
+        let next_pos = pos + line.len() + 1;
+        let next = lines.next();
+        if let Ok(count) = without_comment(line).trim().parse::<usize>() {
+            if let Some(next_line) = next {
+                if without_comment(next_line).trim() == "(" {
+                    // The `(` line must be whole (followed by a line break) in `text`.
+                    let body_start = next_pos + next_line.len() + 1;
+                    return (body_start <= text.len()).then_some((count, body_start));
+                }
+            }
+        }
+        line = next?;
+        pos = next_pos;
+    }
 }
 
 /// The whitespace-separated tokens of `inner`, each read by `parse` (`None` fails the whole
@@ -157,7 +289,8 @@ pub(crate) fn par_map_tokens<T: Send>(
     if !parallel::worth_parallel_over(inner.len(), MIN_PARALLEL_BYTES) {
         return run(inner);
     }
-    let target = (inner.len() / (parallel::thread_count() * 4)).max(MIN_PARALLEL_BYTES / 2);
+    let target =
+        (inner.len() / (parallel::effective_thread_count() * 4)).max(MIN_PARALLEL_BYTES / 2);
     let bytes = inner.as_bytes();
     // Chunk boundaries fall on whitespace so no token is split.
     let mut bounds = Vec::new();
