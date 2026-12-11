@@ -45,3 +45,14 @@ See [CLAUDE.md](CLAUDE.md) for the project's development workflow conventions.
 StokesFOAM is released under the [MIT License](LICENSE). OpenFOAM is a separate program under
 the GPL; StokesFOAM drives it as an external process and does not link it (see the About window
 for its notice).
+
+### Bill of materials (INT-01)
+
+The core workflow uses only open-source tools. None of the external programs below is bundled
+with or linked into StokesFOAM; each is installed by the user and started as a separate process.
+
+| Tool | Licence | How StokesFOAM uses it |
+| --- | --- | --- |
+| OpenFOAM v2406 / OpenFOAM 11 | GPL-3.0-or-later | External program under WSL2 (meshing, solving, `foamToVTK` export) |
+| ParaView 5.10+ (checked with 5.11.2) | BSD-3-Clause | Optional external program: Open in ParaView, CGNS export and image rendering through its own `pvpython`/`pvbatch` |
+| Rust crates (egui, eframe, wgpu, muda, rfd, serde, tracing, …) | MIT / Apache-2.0 (per crate, see `Cargo.lock`) | Compiled into StokesFOAM |
