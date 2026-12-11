@@ -9,44 +9,26 @@
 //!
 //! # Every action is all-or-nothing and crash-safe (TOR-06-1nZkFiD)
 //!
-//! 1. A snapshot of the case as it is now is written, and a *journal* naming it and the length of
-//!    the change history is written — before anything else is touched.
-//! 2. The new case is worked out in memory and checked against the target by a state comparison
-//!    (zero differences from the snapshot rolled back to; only the parts the change wrote
-//!    differing for a suppression). A mismatch is an error and nothing has been written.
-//! 3. The history entries are appended, the project file is saved, and only then is the journal
-//!    removed.
-//!
-//! A journal found when a project is opened ([`recover_interrupted`]) means the process stopped
-//! somewhere in step 3: the history is cut back to the recorded length, the case is put back to
-//! the snapshot, and the journal removed — never a half-applied roll-back. Any failure in step 3
-//! is undone the same way before the error is returned.
+//! The new case is worked out in memory first and checked against its target by a state
+//! comparison (zero differences from the snapshot rolled back to; only the parts the change wrote
+//! differing for a suppression); a mismatch is an error and nothing has been written. Then
+//! `project_store::rollback_journal::apply_atomically` writes the journal (the project file's
+//! bytes from before, the history's length, the highest snapshot entry), the snapshot entry, the
+//! history entries and the project file, and removes the journal last. A journal found when a
+//! project is opened ([`recover_interrupted`]) means the process stopped part-way: everything is
+//! put back to how it was — never a half-applied roll-back. A failure part-way is undone the same
+//! way before the error is returned.
 
-use crate::case_snapshots::{set_path, Difference, Snapshotter};
+use crate::case_snapshots::{set_path, snapshot_number, Difference, Snapshotter};
 use crate::history_requests::{stop_instruction, HistoryOutcome, HistoryRequest};
 use crate::project_state::ProjectState;
 use crate::widgets::error_banner::ErrorBanner;
 use change_history::{
     ordinals_text, ChangeEntry, ChangeLog, FieldChange, FIELD_EDIT_KIND, PROJECT_EDIT_KIND,
 };
-use serde::{Deserialize, Serialize};
+use project_store::rollback_journal::{self, Apply, Recovery};
+use serde_json::Value;
 use std::path::{Path, PathBuf};
-
-const JOURNAL_FORMAT: u32 = 1;
-
-/// What an interrupted action leaves behind (`SnapshotStore::write_journal`): enough to put the
-/// project back the way it was.
-#[derive(Serialize, Deserialize)]
-struct Journal {
-    format: u32,
-    /// What was being done, as a sentence ("Roll back to change #4").
-    action: String,
-    /// The snapshot of the case before the action.
-    before_snapshot: String,
-    /// How many entries the change history held before the action.
-    history_len: usize,
-    started: String,
-}
 
 /// The case's mesh was built from inputs this action has changed: handed to the mesh-status code
 /// (`note_case_changed_by_history`).
@@ -133,7 +115,7 @@ fn failed(request: &HistoryRequest, reason: impl std::fmt::Display) -> ErrorBann
             verb(request)
         ),
         "Check the project folder is writable and the disk is not full, then try again. If it \
-         keeps failing, reopen the project: an interrupted action is undone when it opens.",
+         keeps failing, reopen the project: the case is shown as it was last saved.",
         "Dismiss",
     )
 }
@@ -200,7 +182,9 @@ fn check(request: &HistoryRequest, log: &ChangeLog) -> Result<(), ErrorBanner> {
                 return refuse(format!("there is no change #{id}"));
             };
             if entry.kind != PROJECT_EDIT_KIND || entry.category.is_none() {
-                return refuse("it is not an edit that can be suppressed with its dependents".into());
+                return refuse(
+                    "it is not an edit that can be suppressed with its dependents".into(),
+                );
             }
             if log.is_rolled_back(*id) {
                 return refuse("it was rolled back and is kept for audit only".into());
@@ -244,25 +228,25 @@ fn check(request: &HistoryRequest, log: &ChangeLog) -> Result<(), ErrorBanner> {
     }
 }
 
-/// The part of the log the action is allowed to change in the case, for the check afterwards:
-/// every part the suppressed (or restored) changes wrote.
+/// The parts of the case the action is allowed to change, for the check afterwards: every part
+/// the suppressed (or restored) changes wrote.
 fn written_parts(snap: &Snapshotter, log: &ChangeLog, ids: &[u64]) -> Result<Vec<String>, String> {
     let mut parts = Vec::new();
     for id in ids {
-        let snapshot = log
+        let number = log
             .entry(*id)
             .and_then(|e| e.snapshot.as_deref())
+            .and_then(snapshot_number)
             .ok_or_else(|| format!("change #{id} has no snapshot"))?;
-        for op in snap.load(snapshot).map_err(|e| e.to_string())?.ops {
+        for op in snap.load(number).map_err(|e| e.to_string())?.ops {
             parts.push(op.path);
         }
     }
     Ok(parts)
 }
 
-/// Writes `value` over the part of `snapshot_ops`, for restoring a change: the case with change
-/// `id` brought back — each part it wrote takes the value it gave it, except a part a later live
-/// change wrote again, which keeps that later value (the same rule as
+/// The case with change `id` brought back: each part it wrote takes the value it gave it, except a
+/// part a later live change wrote again, which keeps that later value (the same rule as
 /// [`Snapshotter::without_change`], the other way round).
 fn with_change(
     snap: &mut Snapshotter,
@@ -273,11 +257,12 @@ fn with_change(
     let entry = log
         .entry(id)
         .ok_or_else(|| format!("there is no change #{id}"))?;
-    let snapshot_id = entry
+    let number = entry
         .snapshot
         .as_deref()
+        .and_then(snapshot_number)
         .ok_or("no snapshot of the case was kept after this change")?;
-    let file = snap.load(snapshot_id).map_err(|e| e.to_string())?;
+    let file = snap.load(number).map_err(|e| e.to_string())?;
     if file.ops.is_empty() {
         return Err(format!(
             "change #{id} wrote nothing of its own: it was made in one step with a neighbouring change"
@@ -289,7 +274,7 @@ fn with_change(
             log.is_live(later)
                 && log
                     .entry(later)
-                    .is_some_and(|e| e.touches.iter().any(|t| *t == op.path))
+                    .is_some_and(|e| e.touches.contains(&op.path))
         });
         if !overridden {
             set_path(&mut inputs, &op.path, op.new.clone())?;
@@ -311,31 +296,61 @@ struct Performed {
     anchor: u64,
     /// For a suppression or restoration: every change whose written parts the case may differ in.
     suppressed_or_restored: Vec<u64>,
+    /// The snapshot entry of the last new history entry — its number (the entry's own ordinal) and
+    /// the case inputs it holds — for a roll-back or its undo; a suppression or restoration gets
+    /// its own from the case it produced.
+    entry: Option<(u64, Value)>,
+}
+
+/// The case must equal the snapshot of the latest entry before a roll-back goes back or an undo
+/// goes forward: that snapshot is the state the new entry records as the one it left.
+fn check_matches_latest_snapshot(
+    snap: &mut Snapshotter,
+    log: &ChangeLog,
+    live: &ProjectState,
+) -> Result<(), String> {
+    let latest = log
+        .latest_snapshot()
+        .and_then(|s| snapshot_number(&s))
+        .ok_or("no snapshot of the case as it is now exists to go back to")?;
+    let differences = snap
+        .differences_from_snapshot(live, latest)
+        .map_err(|e| e.to_string())?;
+    if differences.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "the case is not as the last snapshot (after change #{latest}) kept it: {} part(s) differ, \
+             so \"Undo rollback\" could not bring it back exactly",
+            differences.len()
+        ))
+    }
 }
 
 /// Works the request out in memory: the log gets its new entries, and the new case is returned.
-/// Nothing is written to the project here (snapshots of the cases it passes through excepted).
+/// Nothing is written to the project here.
 fn perform(
     request: &HistoryRequest,
     live: &ProjectState,
     log: &mut ChangeLog,
     snap: &mut Snapshotter,
-    before_snapshot: &str,
 ) -> Result<Performed, String> {
     match request {
         HistoryRequest::RollBack { id } => {
+            check_matches_latest_snapshot(snap, log, live)?;
             let target = log
                 .entry(*id)
-                .and_then(|e| e.snapshot.clone())
+                .and_then(|e| e.snapshot.as_deref())
+                .and_then(snapshot_number)
                 .ok_or("no snapshot of the case was kept after this change")?;
-            let rolled = log.roll_back(*id, before_snapshot.to_string())?;
-            let inputs = snap.load(&target).map_err(|e| e.to_string())?.state;
+            let inputs = snap.state_of(target).map_err(|e| e.to_string())?;
+            let rolled = log.roll_back(*id)?;
             let state = snap
                 .apply_inputs(&inputs, live)
                 .map_err(|e| e.to_string())?;
             snap.note_applied(&inputs, &state);
             let differences = snap
-                .differences_from_snapshot(&state, &target)
+                .differences_from_snapshot(&state, target)
                 .map_err(|e| e.to_string())?;
             if !differences.is_empty() {
                 return Err(format!(
@@ -344,43 +359,47 @@ fn perform(
                     differences.len()
                 ));
             }
-            let also = if rolled.rolled_back.is_empty() {
-                Vec::new()
-            } else {
-                vec![format!(
+            let also =
+                if rolled.rolled_back.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![format!(
                     "{} {} now marked \"Rolled back\": kept in the list for audit, not applied.",
                     capitalised(&ordinals_text(&rolled.rolled_back)),
                     if rolled.rolled_back.len() == 1 { "is" } else { "are" }
                 )]
-            };
+                };
             Ok(Performed {
                 state,
                 summary: format!("Rolled back to change #{id}."),
                 also,
                 anchor: *id,
                 suppressed_or_restored: Vec::new(),
+                entry: Some((rolled.entry_id, inputs)),
             })
         }
         HistoryRequest::UndoRollback { rollback_id } => {
+            check_matches_latest_snapshot(snap, log, live)?;
             let was_marked: Vec<u64> = (1..=log.len() as u64)
                 .filter(|id| log.rolled_back_by(*id) == Some(*rollback_id))
                 .collect();
             let target = log
                 .entry(*rollback_id)
-                .and_then(|e| e.before_snapshot.clone())
+                .and_then(|e| e.before_snapshot.as_deref())
+                .and_then(snapshot_number)
                 .ok_or("the roll-back kept no snapshot of the case before it")?;
             let to = log
                 .entry(*rollback_id)
                 .and_then(|e| e.rolls_back_to)
                 .unwrap_or(0);
-            log.undo_rollback(*rollback_id)?;
-            let inputs = snap.load(&target).map_err(|e| e.to_string())?.state;
+            let inputs = snap.state_of(target).map_err(|e| e.to_string())?;
+            let undo_id = log.undo_rollback(*rollback_id)?;
             let state = snap
                 .apply_inputs(&inputs, live)
                 .map_err(|e| e.to_string())?;
             snap.note_applied(&inputs, &state);
             let differences = snap
-                .differences_from_snapshot(&state, &target)
+                .differences_from_snapshot(&state, target)
                 .map_err(|e| e.to_string())?;
             if !differences.is_empty() {
                 return Err(format!(
@@ -404,14 +423,12 @@ fn perform(
                 also,
                 anchor: *rollback_id,
                 suppressed_or_restored: Vec::new(),
+                entry: Some((undo_id, inputs)),
             })
         }
         HistoryRequest::Suppress { id } => {
             log.suppress(*id).map_err(|conflict| {
-                format!(
-                    "{} depend on it",
-                    ordinals_text(&conflict.dependent_ids)
-                )
+                format!("{} depend on it", ordinals_text(&conflict.dependent_ids))
             })?;
             let state = snap.without_change(log, *id, live)?;
             Ok(Performed {
@@ -420,6 +437,7 @@ fn perform(
                 also: Vec::new(),
                 anchor: *id,
                 suppressed_or_restored: vec![*id],
+                entry: None,
             })
         }
         HistoryRequest::SuppressWithDependents { id } => {
@@ -489,6 +507,7 @@ fn perform(
                 also,
                 anchor: *id,
                 suppressed_or_restored: suppressed,
+                entry: None,
             })
         }
         HistoryRequest::Restore { id } => {
@@ -501,6 +520,7 @@ fn perform(
                 also: Vec::new(),
                 anchor: *id,
                 suppressed_or_restored: vec![*id],
+                entry: None,
             })
         }
     }
@@ -556,9 +576,9 @@ fn now_ns() -> u64 {
 /// to the log the file now holds, or left as it was on error). `running_job` names a running
 /// mesher or solver, which refuses the request (TOR-06-xudsVCW).
 ///
-/// All-or-nothing (see the module comment): on `Err` the project file, the history file, `log`
-/// and the case are exactly as they were; on `Ok` the history entries are written and the project
-/// file holds the returned case.
+/// All-or-nothing (see the module comment): on `Err` the project file, the history file, the
+/// snapshot store, `log` and the case are exactly as they were; on `Ok` the history entries are
+/// written and the project file holds the returned case.
 pub fn carry_out(
     request: &HistoryRequest,
     live: &ProjectState,
@@ -568,6 +588,31 @@ pub fn carry_out(
     name: &str,
     running_job: Option<&str>,
 ) -> Result<Applied, ErrorBanner> {
+    carry_out_with(
+        request,
+        live,
+        log,
+        snap,
+        dir,
+        name,
+        running_job,
+        &mut |_| {},
+    )
+}
+
+/// [`carry_out`] with a hook told how many of the journal's steps have finished (a test stops the
+/// process at an exact one).
+#[allow(clippy::too_many_arguments)]
+pub fn carry_out_with(
+    request: &HistoryRequest,
+    live: &ProjectState,
+    log: &mut ChangeLog,
+    snap: &mut Snapshotter,
+    dir: &Path,
+    name: &str,
+    running_job: Option<&str>,
+    after_step: &mut dyn FnMut(u32),
+) -> Result<Applied, ErrorBanner> {
     if let Some(job) = running_job {
         return Err(refused_while_running(job, request));
     }
@@ -575,126 +620,119 @@ pub fn carry_out(
     let start = log.len();
     let values_before = log.rebuild_full();
 
-    // 1. The way back, written before anything is touched.
-    let before_snapshot = snap
-        .snapshot_of(live)
-        .map_err(|e| failed(request, format!("the case could not be saved as a snapshot ({e})")))?;
-    let journal = Journal {
-        format: JOURNAL_FORMAT,
-        action: verb(request),
-        before_snapshot: before_snapshot.clone(),
-        history_len: start,
-        started: change_history::now_rfc3339(),
-    };
-    let journal_text = serde_json::to_string_pretty(&journal)
-        .map_err(|e| failed(request, format!("the journal could not be written ({e})")))?;
-    snap.store()
-        .write_journal(&journal_text)
-        .map_err(|e| failed(request, format!("the journal could not be written ({e})")))?;
-    let abandon = |log: &mut ChangeLog, snap: &Snapshotter| {
-        log.truncate(start);
-        let _ = snap.store().clear_journal();
-    };
-
-    // 2. The new case, in memory, and its check.
-    let performed = match perform(request, live, log, snap, &before_snapshot) {
+    // The new case, in memory, and its check: nothing is written until it passes.
+    let mut performed = match perform(request, live, log, snap) {
         Ok(p) => p,
         Err(reason) => {
-            abandon(log, snap);
+            log.truncate(start);
             return Err(failed(request, reason));
         }
+    };
+    let abandon = |log: &mut ChangeLog, reason: String| {
+        log.truncate(start);
+        failed(request, reason)
     };
     let differences = match snap.differences(live, &performed.state) {
         Ok(d) => d,
         Err(e) => {
-            abandon(log, snap);
-            return Err(failed(request, format!("the new case could not be checked ({e})")));
+            return Err(abandon(
+                log,
+                format!("the new case could not be checked ({e})"),
+            ));
         }
     };
     if !performed.suppressed_or_restored.is_empty() {
         // Only what the change wrote may differ — and nothing else of the case.
         let allowed = match written_parts(snap, log, &performed.suppressed_or_restored) {
             Ok(a) => a,
-            Err(reason) => {
-                abandon(log, snap);
-                return Err(failed(request, reason));
-            }
+            Err(reason) => return Err(abandon(log, reason)),
         };
         let stray: Vec<&Difference> = differences
             .iter()
             .filter(|d| !allowed.iter().any(|a| related(&d.path, a)))
             .collect();
         if !stray.is_empty() {
-            abandon(log, snap);
-            return Err(failed(
-                request,
-                format!(
-                    "the case differed from the rebuilt one in {} part(s) the change did not \
-                     write ({})",
-                    stray.len(),
-                    stray
-                        .iter()
-                        .take(3)
-                        .map(|d| d.path.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-            ));
+            let reason = format!(
+                "the case differed from the rebuilt one in {} part(s) the change did not write \
+                 ({})",
+                stray.len(),
+                stray
+                    .iter()
+                    .take(3)
+                    .map(|d| d.path.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            return Err(abandon(log, reason));
         }
-        // The case after a suppression or restoration is itself a state to roll back to.
-        match snap.snapshot_of(&performed.state) {
-            Ok(id) => {
-                log.set_snapshot(log.len() as u64, id);
-            }
+        // The case after a suppression or restoration is itself a state to roll back to: the last
+        // new entry's snapshot, numbered like the entry.
+        let inputs = match snap.inputs(&performed.state) {
+            Ok(i) => i,
             Err(e) => {
-                abandon(log, snap);
-                return Err(failed(
-                    request,
+                return Err(abandon(
+                    log,
                     format!("the new case could not be saved as a snapshot ({e})"),
-                ));
+                ))
             }
+        };
+        let number = log.len() as u64;
+        log.set_snapshot(number, number.to_string());
+        performed.entry = Some((number, inputs));
+    }
+    let Some((number, inputs)) = performed.entry.take() else {
+        return Err(abandon(log, "nothing was worked out to record".to_string()));
+    };
+
+    // Journal, snapshot entry, history, project file; the journal goes last.
+    let mut history_lines = Vec::new();
+    for entry in &log.entries()[start..] {
+        match serde_json::to_string(entry) {
+            Ok(line) => history_lines.push(line),
+            Err(e) => return Err(abandon(log, format!("an entry could not be written ({e})"))),
         }
     }
-
-    // 3. History, then project file, then the journal goes.
-    let undo_writes = |log: &mut ChangeLog, snap: &Snapshotter| {
-        log.truncate(start);
-        let _ = change_history::truncate_history(dir, name, start);
-        let _ = project_store::autosave::save_stamped(
-            &project_file_path(dir, name),
-            live,
-            now_ns(),
-        );
-        let _ = snap.store().clear_journal();
+    let new_project_bytes = match serde_json::to_vec(&project_store::autosave::Stamped {
+        saved_at_unix_ns: now_ns(),
+        state: &performed.state,
+    }) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            return Err(abandon(
+                log,
+                format!("the project could not be written ({e})"),
+            ))
+        }
     };
-    if let Err(e) = log.persist_from(dir, name, start) {
-        undo_writes(log, snap);
-        return Err(failed(request, format!("the change history could not be written ({e})")));
-    }
-    if let Err(e) = project_store::autosave::save_stamped(
-        &project_file_path(dir, name),
-        &performed.state,
-        now_ns(),
-    ) {
-        undo_writes(log, snap);
-        return Err(failed(request, format!("the project could not be saved ({e})")));
-    }
-    if let Err(e) = snap.store().clear_journal() {
-        undo_writes(log, snap);
-        return Err(failed(request, format!("the journal could not be removed ({e})")));
+    let plan = Apply {
+        project_dir: dir.to_path_buf(),
+        name: name.to_string(),
+        new_project_bytes,
+        history_lines,
+        new_entry: (number, Snapshotter::entry_document(&inputs)),
+        new_delta: None,
+    };
+    if let Err(e) = rollback_journal::apply_atomically(&plan, after_step) {
+        // Whatever part was written is put back from the journal.
+        let undone = rollback_journal::recover(dir, name);
+        let reason = match undone {
+            Ok(_) => format!("it could not be written ({e})"),
+            Err(r) => format!(
+                "it could not be written ({e}), and putting back what was written failed too \
+                 ({r}); reopen the project to finish putting it back"
+            ),
+        };
+        return Err(abandon(log, reason));
     }
 
     let values_after = log.rebuild_full();
     let changed = changed_fields(live, &performed.state, &values_before, &values_after);
     let mut also = performed.also;
     also.dedup();
-    let mesh_change = differences
-        .iter()
-        .any(is_mesh_input)
-        .then(|| MeshChange {
-            change_id: performed.anchor,
-            description: performed.summary.clone(),
-        });
+    let mesh_change = differences.iter().any(is_mesh_input).then(|| MeshChange {
+        change_id: performed.anchor,
+        description: performed.summary.clone(),
+    });
     Ok(Applied {
         state: performed.state,
         outcome: HistoryOutcome {
@@ -706,105 +744,39 @@ pub fn carry_out(
     })
 }
 
-/// What [`recover_interrupted`] did.
-#[derive(Clone, Debug)]
-pub struct Recovered {
-    /// The case before the interrupted action: the state to open the project with.
-    pub state: ProjectState,
-    /// What was being done ("roll back to change #4").
-    pub action: String,
-    /// How many history entries the interrupted action had already written, now removed.
-    pub entries_removed: usize,
+/// The notice shown when a project that was interrupted in the middle of a roll-back or
+/// suppression is opened (TOR-06-1nZkFiD).
+pub fn interrupted_banner() -> ErrorBanner {
+    ErrorBanner::new(
+        "The last session stopped in the middle of a roll-back or suppression. The project, its \
+         change history and its snapshots were put back to how they were before it began, and no \
+         part of it was applied.",
+        "Open History & Trust (S-06) and do it again if you still want it.",
+        "Dismiss",
+    )
 }
 
-impl Recovered {
-    /// The notice shown when the project opens.
-    pub fn banner(&self) -> ErrorBanner {
-        ErrorBanner::new(
-            format!(
-                "The last session stopped while it was trying to {}. The case was put back to how \
-                 it was before that began, and no part of it was applied.",
-                self.action
-            ),
-            "Open History & Trust (S-06) and do it again if you still want it.",
-            "Dismiss",
-        )
-    }
-}
-
-/// TOR-06-1nZkFiD: when a project is opened — `loaded` is the case its file holds — finishes
-/// what a crash cut short. A journal means an action stopped before it finished: the change
-/// history is cut back to the length the journal records, the case is put back to the snapshot
-/// the journal names (checked by a state comparison: zero differences), the project file is
-/// saved with it, and the journal is removed. `None` when no action was interrupted.
-///
-/// Safe to run again if it is itself interrupted: the journal is removed last.
-pub fn recover_interrupted(
-    dir: &Path,
-    name: &str,
-    loaded: &ProjectState,
-    snap: &mut Snapshotter,
-) -> Result<Option<Recovered>, ErrorBanner> {
-    let problem = |text: String| {
-        ErrorBanner::new(
-            format!("An interrupted roll-back or suppression could not be undone: {text}."),
-            "Check the project folder is writable, then open the project again; the case is \
-             shown as it was last saved until then.",
-            "Dismiss",
-        )
-    };
-    let text = match snap.store().read_journal() {
-        Ok(Some(text)) => text,
-        Ok(None) => return Ok(None),
-        Err(e) => return Err(problem(format!("its journal could not be read ({e})"))),
-    };
-    let journal: Journal = match serde_json::from_str(&text) {
-        Ok(j) if matches!(&j, Journal { format, .. } if *format == JOURNAL_FORMAT) => j,
-        _ => {
-            // Nothing can be done with it, and it would be found again at every open.
-            let _ = snap.store().clear_journal();
-            return Err(ErrorBanner::new(
-                "A roll-back or suppression was interrupted, but the record of how to undo it \
-                 could not be read, so the case is shown as it was last saved.",
-                "Check the Change History in History & Trust (S-06) for entries that were not \
-                 applied, and roll back to the last change you trust.",
-                "Dismiss",
-            ));
+/// TOR-06-1nZkFiD: when a project is opened — before its file is read — finishes what a crash
+/// cut short. A journal means an action stopped before it finished: the project file, the change
+/// history's length and the snapshot entries are put back (`rollback_journal::recover`). `true`
+/// when an interrupted action was undone, which the caller reports with [`interrupted_banner`].
+pub fn recover_interrupted(dir: &Path, name: &str) -> Result<bool, ErrorBanner> {
+    match rollback_journal::recover(dir, name) {
+        Ok(Recovery::Nothing) => Ok(false),
+        Ok(Recovery::RolledBackToBefore) => {
+            tracing::warn!("an interrupted roll-back or suppression was undone");
+            Ok(true)
         }
-    };
-    let inputs = snap
-        .load(&journal.before_snapshot)
-        .map_err(|e| problem(format!("the snapshot from before it could not be read ({e})")))?
-        .state;
-    let state = snap
-        .apply_inputs(&inputs, loaded)
-        .map_err(|e| problem(e.to_string()))?;
-    snap.note_applied(&inputs, &state);
-    let differences = snap
-        .differences_from_snapshot(&state, &journal.before_snapshot)
-        .map_err(|e| problem(e.to_string()))?;
-    if !differences.is_empty() {
-        return Err(problem(format!(
-            "the case did not equal its state from before it ({} parts differ)",
-            differences.len()
-        )));
+        Err(e) => Err(ErrorBanner::new(
+            format!(
+                "A roll-back or suppression was interrupted, and putting the project back as it \
+                 was failed ({e}). The project was not opened."
+            ),
+            "Check the project folder is writable and the disk is not full, then open the \
+             project again: the journal is kept, so nothing is lost.",
+            "Dismiss",
+        )),
     }
-    let entries_removed = change_history::truncate_history(dir, name, journal.history_len)
-        .map_err(|e| problem(format!("the change history could not be cut back ({e})")))?;
-    project_store::autosave::save_stamped(&project_file_path(dir, name), &state, now_ns())
-        .map_err(|e| problem(format!("the project could not be saved ({e})")))?;
-    snap.store()
-        .clear_journal()
-        .map_err(|e| problem(format!("its journal could not be removed ({e})")))?;
-    tracing::warn!(
-        "an interrupted action ({}) was undone: {entries_removed} history entr(ies) removed",
-        journal.action
-    );
-    Ok(Some(Recovered {
-        state,
-        action: journal.action,
-        entries_removed,
-    }))
 }
 
 #[cfg(test)]

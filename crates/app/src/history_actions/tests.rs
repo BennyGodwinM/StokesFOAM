@@ -57,7 +57,7 @@ impl Project {
     fn new(label: &str, base: ProjectState) -> Self {
         let dir = dir(label);
         Self {
-            snap: Snapshotter::new(&dir, "wing"),
+            snap: Snapshotter::open(&dir, "wing").unwrap(),
             dir,
             name: "wing",
             log: ChangeLog::new(),
@@ -85,7 +85,12 @@ impl Project {
             crate::state_history::changes(&before, &self.state, "2026-01-01T00:00:00Z");
         assert_eq!(entries.len(), 1, "{entries:?}");
         self.snap
-            .assign_project_edits(&before, &self.state, &mut entries)
+            .assign_project_edits(
+                self.log.len() as u64 + 1,
+                &before,
+                &self.state,
+                &mut entries,
+            )
             .unwrap();
         change_history::append_entries(&self.dir, self.name, &entries).unwrap();
         let id = self.log.record(entries.remove(0));
@@ -101,7 +106,9 @@ impl Project {
         let mut entries = vec![ChangeEntry::field_edit_referencing_patch(
             field, "0", "5", patch,
         )];
-        self.snap.assign_current(&self.state, &mut entries).unwrap();
+        self.snap
+            .assign_current(self.log.len() as u64 + 1, &self.state, &mut entries)
+            .unwrap();
         change_history::append_entries(&self.dir, self.name, &entries).unwrap();
         let id = self.log.record(entries.remove(0));
         self.edits.push(edit(|_| {}));
@@ -155,7 +162,7 @@ impl Project {
     }
 
     fn journal_present(&self) -> bool {
-        self.snap.store().read_journal().unwrap().is_some()
+        rollback_journal::journal_path(&self.dir, self.name).exists()
     }
 }
 
@@ -200,10 +207,10 @@ fn test_tor_06_emazp5m_rolling_back_to_change_4_of_10_equals_the_state_after_it(
     // The case equals the state it had right after change #4 — a state comparison finds nothing.
     let after4 = p.after[3].clone();
     assert_eq!(p.differences(&applied.state, &after4), Vec::<String>::new());
-    let sid = p.log.entry(4).unwrap().snapshot.clone().unwrap();
+    let number = snapshot_number(p.log.entry(4).unwrap().snapshot.as_deref().unwrap()).unwrap();
     assert!(p
         .snap
-        .differences_from_snapshot(&applied.state, &sid)
+        .differences_from_snapshot(&applied.state, number)
         .unwrap()
         .is_empty());
     // And it equals the case built by hand from changes 1 to 4.
@@ -214,7 +221,10 @@ fn test_tor_06_emazp5m_rolling_back_to_change_4_of_10_equals_the_state_after_it(
         }
         s
     };
-    assert_eq!(p.differences(&applied.state, &by_hand), Vec::<String>::new());
+    assert_eq!(
+        p.differences(&applied.state, &by_hand),
+        Vec::<String>::new()
+    );
 
     // Changes #5 to #10 stay listed, each marked "Rolled back"; #1 to #4 are not.
     let on_disk = p.history_on_disk();
@@ -298,13 +308,18 @@ fn test_tor_06_q2gctyk_undoing_the_rollback_restores_the_exact_state_before_it()
     p.state = rolled.state.clone();
     assert!(p.log.undoable_rollback() == Some(11));
 
-    let undone = p.run(HistoryRequest::UndoRollback { rollback_id: 11 }).unwrap();
+    let undone = p
+        .run(HistoryRequest::UndoRollback { rollback_id: 11 })
+        .unwrap();
     assert_eq!(
         p.differences(&undone.state, &before),
         Vec::<String>::new(),
         "zero differences from the state immediately before the rollback"
     );
-    assert_eq!(undone.state.geometry.imported_mesh, before.geometry.imported_mesh);
+    assert_eq!(
+        undone.state.geometry.imported_mesh,
+        before.geometry.imported_mesh
+    );
     let on_disk = p.history_on_disk();
     for id in 5..=10 {
         assert!(!on_disk.is_rolled_back(id), "change #{id}");
@@ -354,7 +369,9 @@ fn ten_with(label: &str, base: ProjectState, first: Edit, third: Edit) -> Projec
     p.edit(edit(|s| s.mesh.mesh_settings.layers.n_surface_layers = 4)); // 2
     p.edit(third); // 3
     p.edit(edit(|s| s.mesh.mesh_settings.layers.expansion_ratio = 1.3)); // 4
-    p.edit(edit(|s| s.mesh.mesh_settings.layers.final_layer_thickness = 0.4)); // 5
+    p.edit(edit(|s| {
+        s.mesh.mesh_settings.layers.final_layer_thickness = 0.4
+    })); // 5
     p.edit(edit(|s| s.mesh.mesh_settings.layers.min_thickness = 0.2)); // 6
     p.edit(edit(|s| {
         s.mesh.mesh_settings.shells = Some(ShellSettings {
@@ -365,7 +382,9 @@ fn ten_with(label: &str, base: ProjectState, first: Edit, third: Edit) -> Projec
     })); // 7
     p.edit(edit(|s| s.mesh.mesh_settings.layers.n_surface_layers = 5)); // 8
     p.edit(edit(|s| s.mesh.mesh_settings.layers.expansion_ratio = 1.4)); // 9
-    p.edit(edit(|s| s.mesh.mesh_settings.layers.final_layer_thickness = 0.5)); // 10
+    p.edit(edit(|s| {
+        s.mesh.mesh_settings.layers.final_layer_thickness = 0.5
+    })); // 10
     p
 }
 
@@ -588,8 +607,14 @@ fn test_tor_06_kfpl0jn_suppressing_with_dependents_names_every_other_change_it_a
         .run(HistoryRequest::SuppressWithDependents { id: 3 })
         .unwrap();
     let all = applied.outcome.also.join("\n");
-    assert!(all.contains("Change #5") && all.contains("suppressed with it"), "{all}");
-    assert!(all.contains("Change #8") && all.contains("dependency"), "{all}");
+    assert!(
+        all.contains("Change #5") && all.contains("suppressed with it"),
+        "{all}"
+    );
+    assert!(
+        all.contains("Change #8") && all.contains("dependency"),
+        "{all}"
+    );
     assert_eq!(applied.outcome.also.len(), 2, "{all}");
 
     // The geometry and the patch are out; everything else is as made by hand.
@@ -632,7 +657,9 @@ fn test_tor_06_saegfwr_a_refinement_box_with_a_level_change_names_it() {
         s.mesh.mesh_settings.geometry_box_levels = vec![None];
     })); // 4: the box ... (the level slot follows its box, which is not an edit)
     p.edit(edit(|s| s.geometry.material_point = [1.0, 1.0, 1.0])); // 5
-    p.edit(edit(|s| s.mesh.mesh_settings.geometry_box_levels = vec![Some(5)])); // 6
+    p.edit(edit(|s| {
+        s.mesh.mesh_settings.geometry_box_levels = vec![Some(5)]
+    })); // 6
     assert_eq!(p.log.dependents_closure(4), vec![6]);
     let err = p.run(HistoryRequest::Suppress { id: 4 }).unwrap_err();
     assert!(err.problem.contains("#6"), "{}", err.problem);
@@ -659,7 +686,10 @@ fn test_tor_06_xudsvcw_every_action_is_refused_while_a_job_runs_and_nothing_chan
     p.state = rolled.state;
     let history_before = std::fs::read(change_history::history_path(&p.dir, p.name)).unwrap();
     let project_before = std::fs::read(project_file_path(&p.dir, p.name)).unwrap();
-    let store_before = p.snap.store().stats().unwrap();
+    let store_before = (
+        p.snap.store().entry_count().unwrap(),
+        p.snap.store().size_bytes().unwrap(),
+    );
     let live = p.state.clone();
     let log_before = p.log.clone();
 
@@ -699,112 +729,126 @@ fn test_tor_06_xudsvcw_every_action_is_refused_while_a_job_runs_and_nothing_chan
             std::fs::read(project_file_path(&p.dir, p.name)).unwrap(),
             project_before
         );
-        assert_eq!(p.snap.store().stats().unwrap(), store_before, "no snapshot");
+        assert_eq!(
+            (
+                p.snap.store().entry_count().unwrap(),
+                p.snap.store().size_bytes().unwrap()
+            ),
+            store_before,
+            "no snapshot"
+        );
         assert!(!p.journal_present());
     }
 }
 
 // ---- TOR-06-1nZkFiD ---------------------------------------------------------------------
 
-/// Does the first half of a roll-back to `target` the way `carry_out` does, and stops: the
-/// journal written, the history entry appended, the project file saved with a case that holds only
-/// *part* of the target (the domain), as a force-stop between two writes would leave it.
-fn crash_midway(p: &mut Project, target: u64, save_half_applied_case: bool) {
+/// Runs a roll-back to `target` and "force-stops" it after `stop_after` of the journal's steps
+/// (the hook unwinds out of the writer, leaving exactly what was on disk at that point).
+fn crash_after(p: &mut Project, target: u64, stop_after: u32) {
     let live = p.state.clone();
-    let before_snapshot = p.snap.snapshot_of(&live).unwrap();
-    let journal = Journal {
-        format: JOURNAL_FORMAT,
-        action: verb(&HistoryRequest::RollBack { id: target }),
-        before_snapshot: before_snapshot.clone(),
-        history_len: p.log.len(),
-        started: change_history::now_rfc3339(),
-    };
-    p.snap
-        .store()
-        .write_journal(&serde_json::to_string(&journal).unwrap())
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        carry_out_with(
+            &HistoryRequest::RollBack { id: target },
+            &live,
+            &mut p.log,
+            &mut p.snap,
+            &p.dir.clone(),
+            p.name,
+            None,
+            &mut |done| {
+                if done == stop_after {
+                    panic!("force-stop");
+                }
+            },
+        )
+    }));
+    assert!(
+        result.is_err(),
+        "the process was stopped at step {stop_after}"
+    );
+}
+
+#[test]
+fn test_tor_06_1nzkfid_a_rollback_stopped_at_any_step_is_undone_when_the_project_is_opened() {
+    // Steps: 1 journal written, 2 snapshot entry written, 3 history entry appended, 4 project
+    // file replaced (the case is wholly the target's), 5 would be the commit.
+    for stop_after in [1, 2, 3, 4] {
+        let mut p = Project::new(&format!("crash-{stop_after}"), with_mesh(30));
+        ten_changes(&mut p);
+        let before = p.state.clone();
+        let history_before = std::fs::read(change_history::history_path(&p.dir, p.name)).unwrap();
+        let entries_before = p.snap.store().last_entry().unwrap();
+        crash_after(&mut p, 4, stop_after);
+        assert!(p.journal_present(), "step {stop_after}");
+        if stop_after >= 3 {
+            assert_eq!(p.history_on_disk().len(), 11, "the entry was written");
+        }
+        if stop_after >= 4 {
+            assert_ne!(p.project_on_disk(), before, "the case was replaced");
+        }
+
+        // The process is gone; the project is opened again.
+        assert!(recover_interrupted(&p.dir, p.name).unwrap());
+
+        let mut reopened = Snapshotter::open(&p.dir, p.name).unwrap();
+        let loaded = p.project_on_disk();
+        assert_eq!(
+            reopened.differences(&loaded, &before).unwrap(),
+            vec![],
+            "the case equals the state before the rollback began (step {stop_after})"
+        );
+        // No change of the interrupted rollback is applied.
+        let log = ChangeLog::load(&p.dir, p.name).unwrap();
+        assert_eq!(log.len(), 10);
+        for id in 1..=10 {
+            assert!(!log.is_rolled_back(id));
+        }
+        assert_eq!(
+            std::fs::read(change_history::history_path(&p.dir, p.name)).unwrap(),
+            history_before
+        );
+        assert_eq!(reopened.store().last_entry().unwrap(), entries_before);
+        assert!(!p.journal_present());
+        // Opened again: nothing more to recover.
+        assert!(!recover_interrupted(&p.dir, p.name).unwrap());
+        assert!(interrupted_banner().problem.contains("put back"));
+        // And the roll-back can simply be done again.
+        let live = loaded;
+        let mut log = log;
+        carry_out(
+            &HistoryRequest::RollBack { id: 4 },
+            &live,
+            &mut log,
+            &mut reopened,
+            &p.dir,
+            p.name,
+            None,
+        )
         .unwrap();
-    let start = p.log.len();
-    p.log.roll_back(target, before_snapshot).unwrap();
-    p.log.persist_from(&p.dir, p.name, start).unwrap();
-    if save_half_applied_case {
-        let mut half = live.clone();
-        half.geometry.domain = p.after[target as usize - 1].geometry.domain;
-        half.geometry.material_point = p.after[target as usize - 1].geometry.material_point;
-        project_store::autosave::save_stamped(&project_file_path(&p.dir, p.name), &half, now_ns())
-            .unwrap();
     }
 }
 
 #[test]
-fn test_tor_06_1nzkfid_an_interrupted_rollback_is_undone_when_the_project_is_opened() {
-    let mut p = Project::new("crash", with_mesh(30));
+fn test_tor_06_1nzkfid_a_roll_back_that_finished_leaves_no_journal_to_undo() {
+    let mut p = Project::new("crash-late", with_mesh(30));
     ten_changes(&mut p);
-    let before = p.state.clone();
-    crash_midway(&mut p, 4, true);
-    assert_eq!(p.history_on_disk().len(), 11, "the entry was written");
-    assert_ne!(p.project_on_disk(), before, "the case is half applied");
-
-    // The process is gone; the project is opened again: a new Snapshotter, the file as saved.
-    let loaded = p.project_on_disk();
-    let mut reopened = Snapshotter::new(&p.dir, p.name);
-    let recovered = recover_interrupted(&p.dir, p.name, &loaded, &mut reopened)
-        .unwrap()
-        .expect("the journal is found");
-
-    // The case equals the state before the rollback began: 0 differences.
-    assert_eq!(
-        reopened.differences(&recovered.state, &before).unwrap(),
-        vec![]
-    );
-    // No change of the interrupted rollback is applied: not the entry, not the half case.
-    let log = ChangeLog::load(&p.dir, p.name).unwrap();
-    assert_eq!(log.len(), 10);
-    assert_eq!(recovered.entries_removed, 1);
-    for id in 1..=10 {
-        assert!(!log.is_rolled_back(id));
-    }
-    assert_eq!(p.project_on_disk(), recovered.state);
-    assert!(reopened.store().read_journal().unwrap().is_none());
-    assert!(recovered.banner().problem.contains("roll back to change #4"));
-    // Opened again: nothing more to recover.
-    assert!(recover_interrupted(&p.dir, p.name, &loaded, &mut reopened)
-        .unwrap()
-        .is_none());
-    // And the rollback can simply be done again.
-    p.log = log;
-    p.state = recovered.state;
-    p.run(HistoryRequest::RollBack { id: 4 }).unwrap();
+    let applied = p.run(HistoryRequest::RollBack { id: 4 }).unwrap();
+    assert!(!recover_interrupted(&p.dir, p.name).unwrap());
+    assert_eq!(p.project_on_disk(), applied.state);
+    assert_eq!(p.history_on_disk().len(), 11);
 }
 
 #[test]
-fn test_tor_06_1nzkfid_a_crash_before_anything_but_the_journal_is_written_changes_nothing() {
-    let mut p = Project::new("crash-early", with_mesh(30));
+fn test_a_case_that_is_not_as_the_last_snapshot_refuses_the_rollback() {
+    let mut p = Project::new("drifted", with_mesh(30));
     ten_changes(&mut p);
-    let before = p.state.clone();
-    // Journal only: neither the history nor the project file was touched yet.
-    let before_snapshot = p.snap.snapshot_of(&before).unwrap();
-    let journal = Journal {
-        format: JOURNAL_FORMAT,
-        action: "suppress change #3".into(),
-        before_snapshot,
-        history_len: 10,
-        started: change_history::now_rfc3339(),
-    };
-    p.snap
-        .store()
-        .write_journal(&serde_json::to_string(&journal).unwrap())
-        .unwrap();
-    let loaded = p.project_on_disk();
-    let mut reopened = Snapshotter::new(&p.dir, p.name);
-    let recovered = recover_interrupted(&p.dir, p.name, &loaded, &mut reopened)
-        .unwrap()
-        .unwrap();
-    assert_eq!(recovered.entries_removed, 0);
-    assert_eq!(
-        reopened.differences(&recovered.state, &before).unwrap(),
-        vec![]
-    );
-    assert_eq!(ChangeLog::load(&p.dir, p.name).unwrap().len(), 10);
+    // The case moved without a recorded change (nothing keeps a snapshot of it).
+    p.state.geometry.domain.upstream_chords = 99.0;
+    let err = p.run(HistoryRequest::RollBack { id: 4 }).unwrap_err();
+    assert!(err.problem.contains("last snapshot"), "{}", err.problem);
+    assert_eq!(p.log.len(), 10);
+    assert!(!p.journal_present());
 }
 
 #[test]
@@ -819,11 +863,18 @@ fn test_tor_06_1nzkfid_a_failure_part_way_puts_everything_back() {
     std::fs::remove_file(&history).unwrap();
     std::fs::create_dir(&history).unwrap();
     let err = p.run(HistoryRequest::RollBack { id: 4 }).unwrap_err();
-    assert!(err.problem.contains("change history could not be written"), "{}", err.problem);
+    assert!(
+        err.problem.contains("could not be written"),
+        "{}",
+        err.problem
+    );
     assert!(err.problem.contains("left unchanged"));
     assert_eq!(p.log.len(), 10, "the in-memory log is back as it was");
     assert_eq!(p.project_on_disk(), project_before);
-    assert!(!p.journal_present(), "the journal does not outlive the failure");
+    assert!(
+        !p.journal_present(),
+        "the journal does not outlive the failure"
+    );
     std::fs::remove_dir(&history).unwrap();
     std::fs::write(&history, kept).unwrap();
     assert_eq!(p.state, live);
@@ -840,12 +891,16 @@ fn test_a_missing_snapshot_refuses_the_rollback_and_changes_nothing() {
         p.snap
             .store()
             .root()
-            .join("snapshots")
+            .join("entries")
             .join(format!("{sid}.json")),
     )
     .unwrap();
     let err = p.run(HistoryRequest::RollBack { id: 4 }).unwrap_err();
-    assert!(err.problem.contains("roll back to change #4"), "{}", err.problem);
+    assert!(
+        err.problem.contains("roll back to change #4"),
+        "{}",
+        err.problem
+    );
     assert_eq!(p.log.len(), 10);
     assert_eq!(p.history_on_disk().len(), 10);
     assert!(!p.journal_present());
@@ -859,7 +914,7 @@ fn test_tor_06_0qwipuu_snapshots_survive_a_reopen_and_roll_back_still_works() {
     ten_changes(&mut p);
     let after4 = p.after[3].clone();
     // A new process: nothing in memory but what the project folder holds.
-    let mut snap = Snapshotter::new(&p.dir, p.name);
+    let mut snap = Snapshotter::open(&p.dir, p.name).unwrap();
     let mut log = ChangeLog::load(&p.dir, p.name).unwrap();
     let (live, _) =
         project_store::autosave::load_stamped::<ProjectState>(&project_file_path(&p.dir, p.name))
@@ -921,10 +976,12 @@ fn test_case_setup_field_edits_are_left_to_the_screen() {
 fn test_rolling_back_over_case_setup_edits_restores_the_wizard_and_names_its_fields() {
     let mut p = Project::new("case-setup", with_mesh(30));
     p.edit(edit(|s| s.geometry.domain.upstream_chords = 6.0)); // 1
-    // 2: a Case Setup edit as the screen records it: the wizard's chord changes.
+                                                               // 2: a Case Setup edit as the screen records it: the wizard's chord changes.
     p.state.case_setup.chord_m = Some(1.5);
     let mut entries = vec![ChangeEntry::field_edit("Chord (m)", "—", "1.5")];
-    p.snap.assign_current(&p.state, &mut entries).unwrap();
+    p.snap
+        .assign_current(p.log.len() as u64 + 1, &p.state, &mut entries)
+        .unwrap();
     change_history::append_entries(&p.dir, p.name, &entries).unwrap();
     p.log.record(entries.remove(0));
     p.after.push(p.state.clone());
@@ -965,10 +1022,15 @@ fn test_rolling_back_a_non_geometry_change_does_not_read_or_copy_a_one_million_t
     }
     let recorded = started.elapsed();
     // The surface was stored once for all the snapshots.
-    assert_eq!(p.snap.store().stats().unwrap().blob_count, 1);
+    assert_eq!(
+        std::fs::read_dir(p.snap.store().root().join("objects"))
+            .unwrap()
+            .count(),
+        1
+    );
 
     // Break the stored copy: reading it back would now fail (it no longer matches its hash).
-    let blob = std::fs::read_dir(p.snap.store().root().join("blobs"))
+    let blob = std::fs::read_dir(p.snap.store().root().join("objects"))
         .unwrap()
         .next()
         .unwrap()
@@ -1007,7 +1069,17 @@ fn test_rolling_back_a_geometry_change_reads_the_stored_surface_once() {
         s.geometry.imported_file_name = Some("b.stl".into());
     })); // 2
     let applied = p.run(HistoryRequest::RollBack { id: 1 }).unwrap();
-    assert_eq!(applied.state.geometry.imported_mesh.as_ref().unwrap().triangles.len(), 50);
+    assert_eq!(
+        applied
+            .state
+            .geometry
+            .imported_mesh
+            .as_ref()
+            .unwrap()
+            .triangles
+            .len(),
+        50
+    );
     assert_eq!(
         p.differences(&applied.state, &p.after[0].clone()),
         Vec::<String>::new()

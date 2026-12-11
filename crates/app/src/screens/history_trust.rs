@@ -13,6 +13,7 @@
 //! change can be brought back with "Restore this change" (UX Baseline "Undo"); both are new,
 //! appended history entries.
 
+use crate::history_requests::{HistoryContext, HistoryRequest, HistoryResult};
 use crate::screens::case_setup_wizard::{CaseRebuild, CaseSetupWizard};
 use crate::screens::convergence_study::ConvergenceStudyPanel;
 use crate::screens::credibility_record::CredibilityPanel;
@@ -120,6 +121,14 @@ pub struct HistoryTrust {
     pub convergence: ConvergenceStudyPanel,
     /// Epic KbcEj8T: the Credibility Record card.
     pub credibility: CredibilityPanel,
+    // --- epic czhzI0d engine hand-off: MINIMAL STUBS, to be replaced by the screen's owner. ---
+    /// A request the user made, left for the application to carry out (`gui.rs` takes it each
+    /// frame; see `history_requests.rs`).
+    pub pending_request: Option<HistoryRequest>,
+    /// What the application tells the screen each frame (running job, snapshot store size).
+    pub context: HistoryContext,
+    /// The result of the last request the application carried out.
+    pub last_result: Option<HistoryResult>,
 }
 
 impl Default for HistoryTrust {
@@ -142,11 +151,19 @@ impl Default for HistoryTrust {
             persist_error: None,
             convergence: ConvergenceStudyPanel::default(),
             credibility: CredibilityPanel::default(),
+            pending_request: None,
+            context: HistoryContext::default(),
+            last_result: None,
         }
     }
 }
 
 impl HistoryTrust {
+    /// Epic czhzI0d STUB: the application hands back what it did with `pending_request`.
+    pub fn finish_request(&mut self, result: HistoryResult) {
+        self.last_result = Some(result);
+    }
+
     /// Reads `<project_dir>/<project_name>.history.jsonl` and enters the matching state. The
     /// read is a synchronous local file read (no background thread, unlike the Mesh/Geometry
     /// workspaces' long-running external processes) — `ScreenState::Loading` exists so the
