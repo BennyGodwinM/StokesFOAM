@@ -67,8 +67,8 @@ impl RecentProjects {
 
 /// Windows paths compare without regard to case.
 fn same_dir(a: &Path, b: &Path) -> bool {
-    a.to_string_lossy()
-        .eq_ignore_ascii_case(&b.to_string_lossy())
+    let (a, b) = (a.to_string_lossy(), b.to_string_lossy()); // path-ok: compared, never shown
+    a.eq_ignore_ascii_case(&b)
 }
 
 /// What the user chose in the list this frame.
@@ -105,6 +105,7 @@ pub fn render(ui: &mut egui::Ui, recent: &RecentProjects) -> Option<RecentAction
                 let button = ui
                     .push_id(open_button_id(index), |ui| ui.button(&entry.name))
                     .inner
+                    // path-ok: the hover names where the user's own project is; no error text.
                     .on_hover_text(entry.project_file().to_string_lossy().into_owned());
                 if button.clicked() {
                     action = Some(RecentAction::Open(entry.clone()));
