@@ -143,7 +143,7 @@ impl Default for RunMonitoring {
             session: None,
             history: RunHistory::default(),
             current_run_id: None,
-            case_dir: std::env::temp_dir().join("stokesfoam-case"),
+            case_dir: crate::project::unsaved_case_dir(),
             history_path: std::env::temp_dir().join("stokesfoam.runs.json"),
             deleted_ids: HashSet::new(),
             cores: CoreCountField::detect(),

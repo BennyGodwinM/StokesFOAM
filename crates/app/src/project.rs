@@ -143,6 +143,19 @@ pub fn create(dir: &Path, name: &str, units: Units) -> std::io::Result<PathBuf> 
     Ok(path)
 }
 
+/// PRJ-01 / ARC-07: the OpenFOAM case folder of project `name` in `dir` —
+/// `<dir>/<name>.case`, a plain case folder next to the project file, so each project keeps its
+/// own mesh, setup and results and a zip of the project folder holds the case.
+pub fn case_dir(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{}.case", name.trim()))
+}
+
+/// The case folder used before any project is open: in the temp folder, but one per process,
+/// so two StokesFOAM windows never write into the same case.
+pub fn unsaved_case_dir() -> PathBuf {
+    std::env::temp_dir().join(format!("stokesfoam-case-{}", std::process::id()))
+}
+
 /// Issue #149: the files keyed on project `name` that already sit in `dir` — what an earlier
 /// project of that name left behind (its lock, recovery data, change history, run history,
 /// convergence studies, credibility record).
@@ -462,5 +475,17 @@ mod tests {
             }
         }
         assert_eq!(Units::Millimeters.to_meters(0.9), 0.9 / 1000.0);
+    }
+
+    /// PRJ-01: two projects never share a case folder, and each case sits in its project folder.
+    #[test]
+    fn each_project_has_its_own_case_folder_inside_its_folder() {
+        let dir = Path::new("projects");
+        let wing = case_dir(dir, "wing");
+        let duct = case_dir(dir, " duct ");
+        assert_ne!(wing, duct);
+        assert_eq!(wing, dir.join("wing.case"));
+        assert_eq!(duct, dir.join("duct.case"));
+        assert!(unsaved_case_dir().ends_with(format!("stokesfoam-case-{}", std::process::id())));
     }
 }

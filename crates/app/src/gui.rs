@@ -1982,6 +1982,10 @@ impl StokesFoamApp {
                 "Dismiss",
             ));
         }
+        // PRJ-01 / ARC-07: each project meshes and solves in its own case folder, inside the
+        // project folder. Work already in flight keeps the folder it started in (the mesher and
+        // the solver session hold their own copy of the path).
+        self.mesh.case_dir = crate::project::case_dir(&dir, &name);
         self.open_project_dir = Some(dir);
         self.open_project_name = Some(name);
         self.last_autosave = Instant::now();

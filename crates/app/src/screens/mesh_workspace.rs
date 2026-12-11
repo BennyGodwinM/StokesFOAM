@@ -240,7 +240,7 @@ impl Default for MeshWorkspace {
             disk_stamp: None,
             refused_from: None,
             focus_after_refusal: false,
-            case_dir: std::env::temp_dir().join("stokesfoam-case"),
+            case_dir: crate::project::unsaved_case_dir(),
             material_point: [0.0, 0.0, 0.0],
             length_unit: None,
             cores: CoreCountField::detect(),
