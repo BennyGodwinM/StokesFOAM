@@ -87,12 +87,13 @@ pub const LIGHT: Tokens = Tokens {
 /// check that writes a cell or face set; the first is `mesh_highlight`). The viewport canvas is
 /// the same dark colour in both themes, so one set serves both; each clears 3:1 against it and
 /// differs from the plain mesh surface (test_failed_metric_colour_contrast).
-pub const FAILED_METRIC_COLOURS: [Rgb; 5] = [
+pub const FAILED_METRIC_COLOURS: [Rgb; 6] = [
     (0xD9, 0x40, 0x33),
     (0xFF, 0xB8, 0x4D),
     (0xB3, 0x88, 0xFF),
     (0x4D, 0xD0, 0xE1),
     (0xF0, 0x62, 0x92),
+    (0x9C, 0xCC, 0x65),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

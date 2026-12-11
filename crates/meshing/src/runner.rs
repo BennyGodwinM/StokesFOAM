@@ -1119,6 +1119,7 @@ mod tests {
                 ("Aspect ratio", "1.2e+03", false, vec![5]),
                 ("Min volume", "1", true, vec![]),
                 ("Volume ratio", "0.03", true, vec![]),
+                ("Face pyramids", "0", true, vec![]),
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);
