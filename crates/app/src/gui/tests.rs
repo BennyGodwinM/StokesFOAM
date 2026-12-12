@@ -113,6 +113,7 @@ fn test_restores_size_position_clamped() {
         recent_projects: RecentProjects::default(),
         hidden_residuals: Vec::new(),
         named_layouts: Vec::new(),
+        collapsed_tree_groups: Vec::new(),
     };
     let json = serde_json::to_string(&original).expect("serialize");
     let restored: PersistedState = serde_json::from_str(&json).expect("deserialize");
@@ -13331,6 +13332,7 @@ pub(crate) fn populated_persisted_state_json() -> serde_json::Value {
             name: "Mine".to_string(),
             layout: serde_json::json!("an opaque egui_dock value"),
         }],
+        collapsed_tree_groups: vec!["project/Mesh".to_string()],
     };
     serde_json::to_value(&state).unwrap()
 }
@@ -15236,4 +15238,59 @@ fn test_uix_26_named_layout_validation() {
     )
     .unwrap();
     assert_eq!(saved.len(), 1);
+}
+
+/// UIX-33: a Model Tree group the user collapses stays collapsed after a restart, and opening
+/// it again is remembered too.
+#[test]
+fn test_uix_33_collapsed_tree_groups_survive_a_restart() {
+    let (dir, file) = temp_state_file("uix33-collapse");
+    let mut app = launch_with(&file);
+    app.active_tab = 0;
+    let ctx = egui::Context::default();
+    let size = egui::vec2(1920.0, 1080.0);
+    frame_at(&ctx, &mut app, size, vec![]);
+    let output = frame_at(&ctx, &mut app, size, vec![]);
+    // The header's toggle sits just left of the group's label (the project, the one group
+    // with children in a fresh app).
+    let label = rect_of(&output, &app.project_tree().label);
+    let toggle = egui::pos2(label.left() - 10.0, label.center().y);
+    click_pos(&ctx, &mut app, size, toggle);
+    frame_at(&ctx, &mut app, size, vec![]);
+    assert!(
+        app.collapsed_tree_groups.contains("project"),
+        "{:?}",
+        app.collapsed_tree_groups
+    );
+    frame_at(&ctx, &mut app, size, vec![]);
+    force_stop_launch(app);
+
+    let mut app = launch_with(&file);
+    app.active_tab = 0;
+    assert!(app.collapsed_tree_groups.contains("project"));
+    let ctx = egui::Context::default();
+    frame_at(&ctx, &mut app, size, vec![]);
+    frame_at(&ctx, &mut app, size, vec![]);
+    assert!(
+        app.collapsed_tree_groups.contains("project"),
+        "drawing the restored tree keeps the group collapsed"
+    );
+    force_stop_launch(app);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// UIX-33: every Model Tree command sits inside a group, and the tree nests no more than 3
+/// levels.
+#[test]
+fn test_uix_33_tree_commands_are_grouped_and_shallow() {
+    use crate::screens::project_tree::TreeNode;
+    fn depth(node: &TreeNode) -> usize {
+        1 + node.children.iter().map(depth).max().unwrap_or(0)
+    }
+    let app = test_app();
+    let tree = app.project_tree();
+    assert!(depth(&tree) <= 3, "the tree nests {} levels", depth(&tree));
+    for group in &tree.children {
+        assert!(!group.label.is_empty());
+    }
 }

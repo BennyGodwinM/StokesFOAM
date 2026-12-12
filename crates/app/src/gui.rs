@@ -448,6 +448,9 @@ struct PersistedState {
     /// UIX-26: the user's named layouts (View > Layouts…).
     #[serde(default)]
     named_layouts: Vec<layouts::NamedLayout>,
+    /// UIX-33: the Model Tree groups the user collapsed (`project_tree::group_key`).
+    #[serde(default)]
+    collapsed_tree_groups: Vec<String>,
 }
 
 /// The panels of the Geometry Workspace's dock (each exactly once in a usable layout).
@@ -742,6 +745,8 @@ struct StokesFoamApp {
     /// UIX-26: the user's named layouts and the window that saves and recalls them.
     named_layouts: Vec<layouts::NamedLayout>,
     layouts_window: layouts::LayoutsWindow,
+    /// UIX-33: the Model Tree groups the user collapsed, kept across restarts.
+    collapsed_tree_groups: std::collections::BTreeSet<String>,
     /// TOR-01-vMMxqON: the window's live placement, read from the real window each frame once
     /// the saved one has been restored — `save()` persists this, not placeholders.
     window: Option<window_placement::Placement>,
@@ -958,7 +963,11 @@ impl<'a> TabViewer for GeometryDockViewer<'a> {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        if let Some(command) = crate::screens::project_tree::ui(ui, &tree) {
+                        if let Some(command) = crate::screens::project_tree::ui(
+                            ui,
+                            &tree,
+                            &mut self.app.collapsed_tree_groups,
+                        ) {
                             self.app.run_tree_command(command);
                         }
                     });
@@ -1161,6 +1170,7 @@ impl StokesFoamApp {
             last_title: String::new(),
             dock_state,
             named_layouts: persisted.named_layouts.clone(),
+            collapsed_tree_groups: persisted.collapsed_tree_groups.iter().cloned().collect(),
             layouts_window: layouts::LayoutsWindow::default(),
             window: persisted.window,
             hwnd: None,
@@ -1285,6 +1295,7 @@ impl StokesFoamApp {
                 .cloned()
                 .collect(),
             named_layouts: self.named_layouts.clone(),
+            collapsed_tree_groups: self.collapsed_tree_groups.iter().cloned().collect(),
         }
     }
 

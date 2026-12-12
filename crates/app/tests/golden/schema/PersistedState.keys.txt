@@ -1,4 +1,6 @@
 active_tab: integer
+collapsed_tree_groups: array
+collapsed_tree_groups[]: string
 general: object
 general.autosave_seconds: integer
 general.default_unit: string
