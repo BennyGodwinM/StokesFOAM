@@ -3632,17 +3632,49 @@ impl StokesFoamApp {
                 &self.geometry.refinement_boxes,
             );
         }
-        if self.mesh.state == MeshScreenState::Populated {
+        // GEO-13: the typed refinement shapes are drawn over the geometry at their typed size,
+        // before meshing too (the viewport shows then whenever there is a shape to draw).
+        let outlines = self.mesh.resolution.outlines();
+        let tokens = crate::theme::tokens_for(ui.visuals());
+        let zone_color = crate::theme::color32(tokens.cut_plane);
+        let shell_color = crate::theme::color32(tokens.mesh_highlight);
+        self.viewport.set_outlines(
+            outlines
+                .iter()
+                .flat_map(|(name, lines)| {
+                    let color = if name.starts_with("Shell ") {
+                        shell_color
+                    } else {
+                        zone_color
+                    };
+                    lines
+                        .iter()
+                        .map(move |l| (l.iter().map(|p| p.map(|v| v as f32)).collect(), color))
+                })
+                .collect(),
+        );
+        let populated = self.mesh.state == MeshScreenState::Populated;
+        if populated || (!outlines.is_empty() && self.geometry.imported_mesh.is_some()) {
             if let Some(mesh) = &self.geometry.imported_mesh {
                 self.viewport.set_mesh(mesh);
-                self.viewport
-                    .set_highlight_overlays(mesh, &self.mesh.highlight_overlays());
+                let overlays = if populated {
+                    self.mesh.highlight_overlays()
+                } else {
+                    Vec::new()
+                };
+                self.viewport.set_highlight_overlays(mesh, &overlays);
             }
             self.viewport.ui(ui, render_state);
-            ui.label(
-                "Click a failed check below to highlight its cells above, colour every failed \
-                 cell by check, or choose a cell set.",
-            );
+            if !outlines.is_empty() {
+                let names: Vec<&str> = outlines.iter().map(|(n, _)| n.as_str()).collect();
+                ui.label(format!("Drawn in the viewport: {}.", names.join(", ")));
+            }
+            if populated {
+                ui.label(
+                    "Click a failed check below to highlight its cells above, colour every \
+                     failed cell by check, or choose a cell set.",
+                );
+            }
         }
         let action = self.mesh.render_screen(ui, Instant::now());
         if action.start_mesh {
