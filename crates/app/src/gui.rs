@@ -94,6 +94,7 @@ struct NativeMenu {
     /// Issue #53: View > Reset Layout.
     reset_layout_id: muda::MenuId,
     layouts_id: muda::MenuId,
+    compact_toolbar_id: muda::MenuId,
 }
 
 /// Issue #53: View > Reset Layout — puts every dock panel back where it starts.
@@ -250,6 +251,8 @@ fn build_native_menu_unlocked() -> NativeMenu {
     let _ = view_menu.append(&reset_layout_item);
     let layouts_item = MenuItem::new(LAYOUTS_MENU_TEXT, true, None::<Accelerator>);
     let _ = view_menu.append(&layouts_item);
+    let compact_item = MenuItem::new(COMPACT_TOOLBAR_MENU_TEXT, true, None::<Accelerator>);
+    let _ = view_menu.append(&compact_item);
 
     let run_menu = Submenu::new("Run", true);
     let run_item = MenuItem::new(
@@ -293,6 +296,7 @@ fn build_native_menu_unlocked() -> NativeMenu {
         quit_id: quit_item.id().clone(),
         reset_layout_id: reset_layout_item.id().clone(),
         layouts_id: layouts_item.id().clone(),
+        compact_toolbar_id: compact_item.id().clone(),
     }
 }
 
@@ -402,6 +406,33 @@ fn f5_pressed_with(input: &egui::InputState, modifiers: egui::Modifiers) -> bool
     })
 }
 
+/// UIX-29/UIX-32: each workflow tab's icon, in `WORKFLOW_TABS` order.
+const WORKFLOW_ICONS: [crate::widgets::tool_button::Icon; 6] = {
+    use crate::widgets::tool_button::Icon;
+    [
+        Icon::Geometry,
+        Icon::Mesh,
+        Icon::CaseSetup,
+        Icon::Run,
+        Icon::Results,
+        Icon::History,
+    ]
+};
+
+/// UIX-32: Ctrl+1 … Ctrl+6 open the workflow tabs (shown in each tab's compact tooltip).
+const WORKFLOW_SHORTCUTS: [&str; 6] = ["Ctrl+1", "Ctrl+2", "Ctrl+3", "Ctrl+4", "Ctrl+5", "Ctrl+6"];
+const WORKFLOW_KEYS: [egui::Key; 6] = [
+    egui::Key::Num1,
+    egui::Key::Num2,
+    egui::Key::Num3,
+    egui::Key::Num4,
+    egui::Key::Num5,
+    egui::Key::Num6,
+];
+
+/// UIX-32: View > Compact Toolbar switches the workflow bar to icons only.
+const COMPACT_TOOLBAR_MENU_TEXT: &str = "Compact Toolbar";
+
 const WORKFLOW_TABS: [&str; 6] = [
     "Geometry",
     "Mesh",
@@ -451,6 +482,9 @@ struct PersistedState {
     /// UIX-33: the Model Tree groups the user collapsed (`project_tree::group_key`).
     #[serde(default)]
     collapsed_tree_groups: Vec<String>,
+    /// UIX-32: the workflow bar shows icons only (View > Compact Toolbar).
+    #[serde(default)]
+    compact_toolbar: bool,
 }
 
 /// The panels of the Geometry Workspace's dock (each exactly once in a usable layout).
@@ -747,6 +781,8 @@ struct StokesFoamApp {
     layouts_window: layouts::LayoutsWindow,
     /// UIX-33: the Model Tree groups the user collapsed, kept across restarts.
     collapsed_tree_groups: std::collections::BTreeSet<String>,
+    /// UIX-32: icons only in the workflow bar.
+    compact_toolbar: bool,
     /// TOR-01-vMMxqON: the window's live placement, read from the real window each frame once
     /// the saved one has been restored — `save()` persists this, not placeholders.
     window: Option<window_placement::Placement>,
@@ -1171,6 +1207,7 @@ impl StokesFoamApp {
             dock_state,
             named_layouts: persisted.named_layouts.clone(),
             collapsed_tree_groups: persisted.collapsed_tree_groups.iter().cloned().collect(),
+            compact_toolbar: persisted.compact_toolbar,
             layouts_window: layouts::LayoutsWindow::default(),
             window: persisted.window,
             hwnd: None,
@@ -1296,6 +1333,7 @@ impl StokesFoamApp {
                 .collect(),
             named_layouts: self.named_layouts.clone(),
             collapsed_tree_groups: self.collapsed_tree_groups.iter().cloned().collect(),
+            compact_toolbar: self.compact_toolbar,
         }
     }
 
@@ -2706,6 +2744,7 @@ impl StokesFoamApp {
         }
 
         apply_reduced_motion(ctx, self.reduced_motion);
+        apply_tooltip_delay(ctx);
         self.apply_theme(ctx);
 
         // Issue #98: a Mesh/Run refusal stops holding the moment a usable installation is chosen
@@ -2803,6 +2842,20 @@ impl StokesFoamApp {
                     // has exactly one `ui.heading`, rendered in the central panel below.
                     ui.label(egui::RichText::new("StokesFOAM").strong().size(16.0));
                     ui.separator();
+                    let compact = self.compact_toolbar;
+                    // UIX-32: Ctrl+1 … Ctrl+6 open the workflow tabs.
+                    let jump = (!modal_open)
+                        .then(|| {
+                            ui.input_mut(|i| {
+                                WORKFLOW_KEYS
+                                    .iter()
+                                    .position(|k| i.consume_key(egui::Modifiers::COMMAND, *k))
+                            })
+                        })
+                        .flatten();
+                    if let Some(i) = jump.filter(|i| self.tab_enabled(*i)) {
+                        self.active_tab = i;
+                    }
                     for (i, tab) in WORKFLOW_TABS.iter().enumerate() {
                         let selected = self.active_tab == i;
                         // Keyboard & focus: a disabled tab is drawn as a plain (disabled)
@@ -2811,11 +2864,22 @@ impl StokesFoamApp {
                         // Tab back to the first tab and make every control after it
                         // unreachable by keyboard.
                         if !self.tab_enabled(i) {
-                            crate::widgets::skippable::add_disabled_label(ui, *tab);
+                            crate::widgets::tool_button::disabled_tool(
+                                ui,
+                                WORKFLOW_ICONS[i],
+                                tab,
+                                compact,
+                            );
                             continue;
                         }
-                        let tab_response =
-                            crate::widgets::selectable::selectable_label(ui, selected, *tab);
+                        let tab_response = crate::widgets::tool_button::tool_button(
+                            ui,
+                            WORKFLOW_ICONS[i],
+                            tab,
+                            selected,
+                            compact,
+                            Some(WORKFLOW_SHORTCUTS[i]),
+                        );
                         // Issue #183: the discard confirmation removed the button that opened it, so
                         // focus goes to the nearest control that remains: the open screen's tab.
                         if selected && std::mem::take(&mut self.focus_active_tab) {
@@ -2826,10 +2890,15 @@ impl StokesFoamApp {
                         }
                     }
                     // UIX-26: the layouts, one click from the main window.
-                    if ui
-                        .button("Layouts")
-                        .on_hover_text("Built-in and saved panel layouts (View > Layouts…)")
-                        .clicked()
+                    if crate::widgets::tool_button::tool_button(
+                        ui,
+                        crate::widgets::tool_button::Icon::Layouts,
+                        "Layouts",
+                        self.layouts_window.open,
+                        compact,
+                        None,
+                    )
+                    .clicked()
                     {
                         self.layouts_window.open();
                     }
@@ -3387,6 +3456,14 @@ fn set_interact_radius(
     };
     if ctx.style().interaction.interact_radius != wanted {
         ctx.style_mut(|style| style.interaction.interact_radius = wanted);
+    }
+}
+
+/// UIX-32: tooltips show within 500 ms of the pointer resting on a control.
+fn apply_tooltip_delay(ctx: &egui::Context) {
+    let wanted = crate::widgets::tool_button::TOOLTIP_DELAY_SECONDS;
+    if ctx.style().interaction.tooltip_delay != wanted {
+        ctx.style_mut(|style| style.interaction.tooltip_delay = wanted);
     }
 }
 
@@ -5420,6 +5497,8 @@ impl StokesFoamApp {
             self.dock_state = default_dock_layout();
         } else if *id == self.native_menu.layouts_id && !modal_open {
             self.layouts_window.open();
+        } else if *id == self.native_menu.compact_toolbar_id {
+            self.compact_toolbar = !self.compact_toolbar;
         }
     }
 }

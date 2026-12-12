@@ -114,6 +114,7 @@ fn test_restores_size_position_clamped() {
         hidden_residuals: Vec::new(),
         named_layouts: Vec::new(),
         collapsed_tree_groups: Vec::new(),
+        compact_toolbar: false,
     };
     let json = serde_json::to_string(&original).expect("serialize");
     let restored: PersistedState = serde_json::from_str(&json).expect("deserialize");
@@ -13333,6 +13334,7 @@ pub(crate) fn populated_persisted_state_json() -> serde_json::Value {
             layout: serde_json::json!("an opaque egui_dock value"),
         }],
         collapsed_tree_groups: vec!["project/Mesh".to_string()],
+        compact_toolbar: true,
     };
     serde_json::to_value(&state).unwrap()
 }
@@ -15293,4 +15295,116 @@ fn test_uix_33_tree_commands_are_grouped_and_shallow() {
     for group in &tree.children {
         assert!(!group.label.is_empty());
     }
+}
+
+/// UIX-32.1/32.2: in the default mode every workflow-bar button shows its text label (3 words
+/// or fewer) beside its icon; after View > Compact Toolbar the labels are gone, every button
+/// keeps its name for assistive technology, and resting on one shows a tooltip with the
+/// command and its shortcut. The choice survives a restart.
+#[test]
+fn test_uix_32_compact_toolbar_tooltips_and_labels() {
+    use crate::widgets::tool_button::{label_word_count, tooltip};
+    let (dir, file) = temp_state_file("uix32-compact");
+    let mut app = launch_with(&file);
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let size = egui::vec2(1920.0, 1080.0);
+    let output = frame_at(&ctx, &mut app, size, vec![]);
+    for tab in WORKFLOW_TABS.iter().chain(["Layouts"].iter()) {
+        assert!(painted(&output, tab), "{tab} shows its label");
+        assert!(label_word_count(tab) <= 3, "{tab}");
+    }
+
+    let id = app.native_menu.compact_toolbar_id.clone();
+    app.menu_event_sender.send(muda::MenuEvent { id }).unwrap();
+    frame_at(&ctx, &mut app, size, vec![]);
+    let output = frame_at(&ctx, &mut app, size, vec![]);
+    assert!(app.compact_toolbar);
+    let update = output
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .expect("accesskit");
+    for (i, tab) in WORKFLOW_TABS.iter().enumerate() {
+        assert!(!painted(&output, tab), "{tab}: icon only in compact mode");
+        if !app.tab_enabled(i) {
+            continue;
+        }
+        let node = update
+            .nodes
+            .iter()
+            .find(|(_, n)| n.name() == Some(*tab))
+            .unwrap_or_else(|| panic!("{tab} keeps its accessible name"));
+        let rect = node.1.bounds().expect("on screen");
+        let centre = egui::pos2(
+            ((rect.x0 + rect.x1) / 2.0) as f32,
+            ((rect.y0 + rect.y1) / 2.0) as f32,
+        );
+        frame_at(
+            &ctx,
+            &mut app,
+            size,
+            vec![egui::Event::PointerMoved(centre)],
+        );
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        let mut shown = false;
+        for _ in 0..3 {
+            let out = frame_at(&ctx, &mut app, size, vec![]);
+            shown |= painted(&out, &tooltip(tab, Some(WORKFLOW_SHORTCUTS[i])));
+        }
+        assert!(shown, "{tab}: its tooltip shows within 500 ms");
+    }
+    force_stop_launch(app);
+    let app = launch_with(&file);
+    assert!(app.compact_toolbar, "compact mode is kept after a restart");
+    force_stop_launch(app);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// UIX-32: Ctrl+1 … Ctrl+6 open each enabled workflow tab.
+#[test]
+fn test_uix_32_workflow_tab_shortcuts() {
+    let mut app = test_app();
+    let ctx = egui::Context::default();
+    frame(&ctx, &mut app, vec![]);
+    for i in (0..6).rev() {
+        if !app.tab_enabled(i) {
+            continue;
+        }
+        frame(
+            &ctx,
+            &mut app,
+            vec![key(WORKFLOW_KEYS[i], egui::Modifiers::COMMAND)],
+        );
+        assert_eq!(app.active_tab, i, "{}", WORKFLOW_SHORTCUTS[i]);
+    }
+}
+
+/// UIX-31: every icon is drawn with the one stroke width.
+#[test]
+fn test_uix_31_icons_use_one_stroke_width() {
+    use crate::widgets::tool_button::{Icon, ICON_STROKE};
+    let ctx = egui::Context::default();
+    let output = ctx.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            for icon in Icon::ALL {
+                let rect = ui
+                    .allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover())
+                    .0;
+                icon.paint(ui.painter(), rect, egui::Color32::WHITE);
+            }
+        });
+    });
+    let mut widths = Vec::new();
+    for clipped in &output.shapes {
+        match &clipped.shape {
+            egui::Shape::LineSegment { stroke, .. } => widths.push(stroke.width),
+            egui::Shape::Path(p) => widths.push(p.stroke.width),
+            egui::Shape::Rect(r) if r.stroke.width > 0.0 => widths.push(r.stroke.width),
+            egui::Shape::Circle(c) if c.stroke.width > 0.0 => widths.push(c.stroke.width),
+            _ => {}
+        }
+    }
+    assert!(!widths.is_empty());
+    assert!(widths.iter().all(|w| *w == ICON_STROKE), "{widths:?}");
 }
