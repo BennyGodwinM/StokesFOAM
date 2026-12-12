@@ -112,6 +112,7 @@ fn test_restores_size_position_clamped() {
         unrecorded_history: Vec::new(),
         recent_projects: RecentProjects::default(),
         hidden_residuals: Vec::new(),
+        named_layouts: Vec::new(),
     };
     let json = serde_json::to_string(&original).expect("serialize");
     let restored: PersistedState = serde_json::from_str(&json).expect("deserialize");
@@ -8967,7 +8968,10 @@ fn test_issue_53_view_reset_layout_restores_the_panels() {
             .as_submenu()
             .cloned()
             .expect("the third menu is View");
-        assert_eq!(native_menu_strings(&view), vec![RESET_LAYOUT_MENU_TEXT]);
+        assert_eq!(
+            native_menu_strings(&view),
+            vec![RESET_LAYOUT_MENU_TEXT, LAYOUTS_MENU_TEXT]
+        );
     }
     drop(native);
     drop(menu_lock);
@@ -13323,6 +13327,10 @@ pub(crate) fn populated_persisted_state_json() -> serde_json::Value {
             recent
         },
         hidden_residuals: vec!["k".to_string()],
+        named_layouts: vec![layouts::NamedLayout {
+            name: "Mine".to_string(),
+            layout: serde_json::json!("an opaque egui_dock value"),
+        }],
     };
     serde_json::to_value(&state).unwrap()
 }
@@ -15069,4 +15077,163 @@ fn test_tor_08_ikpl4la_save_as_copies_the_project_and_switches_to_it() {
     assert!(case.join("constant/polyMesh/points").is_file());
     drop(app);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The on-screen rect of the dock leaf holding `panel` after the last frame.
+fn panel_rect(app: &StokesFoamApp, panel: &str) -> egui::Rect {
+    app.dock_state
+        .main_surface()
+        .iter()
+        .find_map(|node| match node {
+            Node::Leaf { tabs, viewport, .. } if tabs.iter().any(|t| t == panel) => Some(*viewport),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{panel} is docked"))
+}
+
+/// UIX-29.1/29.2: at 1920 by 1080 the default layout shows the Model Tree left of the 3D
+/// Viewport, Properties right of it, the Log below it, and the 3D Viewport takes at least half
+/// the window's area.
+#[test]
+fn test_uix_29_default_layout_regions_and_viewport_share_at_1080p() {
+    let mut app = test_app();
+    app.active_tab = 0;
+    let ctx = egui::Context::default();
+    let size = egui::vec2(1920.0, 1080.0);
+    frame_at(&ctx, &mut app, size, vec![]);
+    frame_at(&ctx, &mut app, size, vec![]);
+    let view = panel_rect(&app, "3D Viewport");
+    let tree = panel_rect(&app, "Model Tree");
+    let props = panel_rect(&app, "Properties");
+    let log = panel_rect(&app, "Log");
+    assert!(
+        tree.right() <= view.left() + 1.0,
+        "tree {tree:?} left of view {view:?}"
+    );
+    assert!(
+        props.left() >= view.right() - 1.0,
+        "properties right of the view"
+    );
+    assert!(log.top() >= view.bottom() - 1.0, "log below the view");
+    let share = view.area() / (size.x * size.y);
+    assert!(
+        share >= 0.5,
+        "the 3D view uses {:.1}% of the window",
+        share * 100.0
+    );
+}
+
+/// UIX-26.2: the Setup, Meshing and Monitoring layouts exist, each holds every panel exactly
+/// once, and clicking one in the Layouts window (opened from the header) applies it.
+#[test]
+fn test_uix_26_built_in_layouts_exist_and_apply() {
+    use layouts::BuiltInLayout;
+    assert_eq!(BuiltInLayout::ALL.len(), 3);
+    for built_in in BuiltInLayout::ALL {
+        assert!(
+            layout_has_each_panel_once(&built_in.dock_state()),
+            "{built_in:?}"
+        );
+    }
+    let mut app = test_app();
+    app.active_tab = 0;
+    let ctx = egui::Context::default();
+    let size = egui::vec2(1920.0, 1080.0);
+    let output = frame_at(&ctx, &mut app, size, vec![]);
+    click_text_at(&ctx, &mut app, size, &output, "Layouts");
+    let output = frame_at(&ctx, &mut app, size, vec![]);
+    assert!(app.layouts_window.open);
+    click_text_at(&ctx, &mut app, size, &output, "Monitoring");
+    assert_eq!(
+        dock_groups_of(&app.dock_state),
+        dock_groups_of(&BuiltInLayout::Monitoring.dock_state())
+    );
+    frame_at(
+        &ctx,
+        &mut app,
+        size,
+        vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert!(!app.layouts_window.open, "Escape closes the Layouts window");
+}
+
+/// UIX-26.1: 10 named layouts, each saved after its own panel moves, survive a restart and
+/// each recalls with every panel within 1 pixel of where it was when saved.
+#[test]
+fn test_uix_26_ten_named_layouts_recall_within_one_pixel_after_restart() {
+    let (dir, file) = temp_state_file("uix26-named");
+    let mut app = launch_with(&file);
+    app.active_tab = 0;
+    let ctx = egui::Context::default();
+    let size = egui::vec2(1920.0, 1080.0);
+    let mut expected = Vec::new();
+    for i in 0..10 {
+        app.dock_state = default_dock_layout();
+        set_separator(&mut app, i % 3, 0.3 + 0.04 * i as f32);
+        if i % 2 == 1 {
+            move_panel(&mut app, "Log", "Properties", TabInsert::Append);
+        }
+        frame_at(&ctx, &mut app, size, vec![]);
+        frame_at(&ctx, &mut app, size, vec![]);
+        let rects: Vec<egui::Rect> = DOCK_PANELS.iter().map(|p| panel_rect(&app, p)).collect();
+        layouts::save_named(
+            &mut app.named_layouts,
+            &format!("Layout {i}"),
+            &app.dock_state,
+        )
+        .unwrap();
+        expected.push(rects);
+    }
+    app.dock_state = default_dock_layout();
+    frame_at(&ctx, &mut app, size, vec![]);
+    frame_at(&ctx, &mut app, size, vec![]);
+    force_stop_launch(app);
+
+    let mut app = launch_with(&file);
+    app.active_tab = 0;
+    assert_eq!(app.named_layouts.len(), 10);
+    for (i, rects) in expected.iter().enumerate() {
+        let saved = app.named_layouts[i].layout.clone();
+        app.dock_state = layouts::recall(&saved).expect("recallable");
+        frame_at(&ctx, &mut app, size, vec![]);
+        frame_at(&ctx, &mut app, size, vec![]);
+        for (panel, want) in DOCK_PANELS.iter().zip(rects) {
+            let got = panel_rect(&app, panel);
+            let off = (got.min - want.min)
+                .length()
+                .max((got.max - want.max).length());
+            assert!(
+                off <= 1.0,
+                "layout {i}: {panel} moved {off} px ({got:?} vs {want:?})"
+            );
+        }
+    }
+    force_stop_launch(app);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// UIX-26: an empty or over-long name is refused with the fix; a used name is replaced.
+#[test]
+fn test_uix_26_named_layout_validation() {
+    let mut saved = Vec::new();
+    let layout = default_dock_layout();
+    assert_eq!(
+        layouts::save_named(&mut saved, "  ", &layout),
+        Err("Enter a layout name.".to_string())
+    );
+    assert!(layouts::save_named(&mut saved, &"x".repeat(41), &layout).is_err());
+    layouts::save_named(&mut saved, "Mine", &layout).unwrap();
+    layouts::save_named(
+        &mut saved,
+        "Mine",
+        &layouts::BuiltInLayout::Meshing.dock_state(),
+    )
+    .unwrap();
+    assert_eq!(saved.len(), 1);
 }

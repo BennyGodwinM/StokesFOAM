@@ -93,10 +93,13 @@ struct NativeMenu {
     quit_id: muda::MenuId,
     /// Issue #53: View > Reset Layout.
     reset_layout_id: muda::MenuId,
+    layouts_id: muda::MenuId,
 }
 
 /// Issue #53: View > Reset Layout — puts every dock panel back where it starts.
 const RESET_LAYOUT_MENU_TEXT: &str = "Reset Layout";
+/// UIX-26: View > Layouts… opens the built-in and named layouts.
+const LAYOUTS_MENU_TEXT: &str = "Layouts…";
 
 impl Drop for NativeMenu {
     fn drop(&mut self) {
@@ -245,6 +248,8 @@ fn build_native_menu_unlocked() -> NativeMenu {
     let view_menu = Submenu::new("View", true);
     let reset_layout_item = MenuItem::new(RESET_LAYOUT_MENU_TEXT, true, None::<Accelerator>);
     let _ = view_menu.append(&reset_layout_item);
+    let layouts_item = MenuItem::new(LAYOUTS_MENU_TEXT, true, None::<Accelerator>);
+    let _ = view_menu.append(&layouts_item);
 
     let run_menu = Submenu::new("Run", true);
     let run_item = MenuItem::new(
@@ -287,6 +292,7 @@ fn build_native_menu_unlocked() -> NativeMenu {
         stop_id: stop_item.id().clone(),
         quit_id: quit_item.id().clone(),
         reset_layout_id: reset_layout_item.id().clone(),
+        layouts_id: layouts_item.id().clone(),
     }
 }
 
@@ -439,6 +445,9 @@ struct PersistedState {
     /// MON-03: the residual fields cleared from Run & Monitoring's plot.
     #[serde(default)]
     hidden_residuals: Vec<String>,
+    /// UIX-26: the user's named layouts (View > Layouts…).
+    #[serde(default)]
+    named_layouts: Vec<layouts::NamedLayout>,
 }
 
 /// The panels of the Geometry Workspace's dock (each exactly once in a usable layout).
@@ -730,6 +739,9 @@ struct StokesFoamApp {
     /// idle window does not repaint every frame.
     last_title: String,
     dock_state: DockState<String>,
+    /// UIX-26: the user's named layouts and the window that saves and recalls them.
+    named_layouts: Vec<layouts::NamedLayout>,
+    layouts_window: layouts::LayoutsWindow,
     /// TOR-01-vMMxqON: the window's live placement, read from the real window each frame once
     /// the saved one has been restored — `save()` persists this, not placeholders.
     window: Option<window_placement::Placement>,
@@ -917,10 +929,12 @@ fn dock_style(
 fn default_dock_layout() -> DockState<String> {
     let mut state = DockState::new(vec!["3D Viewport".to_string()]);
     let surface = state.main_surface_mut();
+    // UIX-29: the 3D Viewport gets 0.86 x 0.82 x 0.83 of the dock area, over half the window
+    // at 1920 by 1080 once the header and tab bars are taken off.
     let [viewport, _props] =
-        surface.split_right(NodeIndex::root(), 0.75, vec!["Properties".to_string()]);
-    let [viewport, _tree] = surface.split_left(viewport, 0.22, vec!["Model Tree".to_string()]);
-    let [_viewport, _log] = surface.split_below(viewport, 0.75, vec!["Log".to_string()]);
+        surface.split_right(NodeIndex::root(), 0.86, vec!["Properties".to_string()]);
+    let [viewport, _tree] = surface.split_left(viewport, 0.18, vec!["Model Tree".to_string()]);
+    let [_viewport, _log] = surface.split_below(viewport, 0.83, vec!["Log".to_string()]);
     state
 }
 
@@ -1146,6 +1160,8 @@ impl StokesFoamApp {
             menu_event_sender,
             last_title: String::new(),
             dock_state,
+            named_layouts: persisted.named_layouts.clone(),
+            layouts_window: layouts::LayoutsWindow::default(),
             window: persisted.window,
             hwnd: None,
             pending_restore: None,
@@ -1268,6 +1284,7 @@ impl StokesFoamApp {
                 .iter()
                 .cloned()
                 .collect(),
+            named_layouts: self.named_layouts.clone(),
         }
     }
 
@@ -2797,6 +2814,14 @@ impl StokesFoamApp {
                             self.active_tab = i;
                         }
                     }
+                    // UIX-26: the layouts, one click from the main window.
+                    if ui
+                        .button("Layouts")
+                        .on_hover_text("Built-in and saved panel layouts (View > Layouts…)")
+                        .clicked()
+                    {
+                        self.layouts_window.open();
+                    }
                     if ui
                         .button(format!("StokesFOAM v{}", env!("CARGO_PKG_VERSION")))
                         .clicked()
@@ -3084,6 +3109,14 @@ impl StokesFoamApp {
             }
         } else {
             self.about_focused = false;
+        }
+
+        // UIX-26: the Layouts window (Escape closes it).
+        let layouts_action =
+            self.layouts_window
+                .show(ctx, &mut self.named_layouts, &self.dock_state);
+        if let Some(layout) = layouts_action.apply {
+            self.dock_state = layout;
         }
 
         // TOR-04-WPrADCJ: an "Open Settings" action on any banner this frame opens S-07, with
@@ -5374,6 +5407,8 @@ impl StokesFoamApp {
             self.stop_command();
         } else if *id == self.native_menu.reset_layout_id && !modal_open {
             self.dock_state = default_dock_layout();
+        } else if *id == self.native_menu.layouts_id && !modal_open {
+            self.layouts_window.open();
         }
     }
 }
@@ -5470,6 +5505,8 @@ pub fn run(app_data: Option<std::path::PathBuf>, backend: ExecutionBackend) {
         }),
     );
 }
+
+mod layouts;
 
 #[cfg(test)]
 mod tests;
