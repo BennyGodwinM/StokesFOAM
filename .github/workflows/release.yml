@@ -1,0 +1,119 @@
+name: Release
+
+# Runs when a release tag vX.Y.Z is pushed (on main; see docs/release-process.md).
+# Checks the tag against Cargo.toml and CHANGELOG.md, builds the release binary, checks
+# --version, packages the Windows zip with SHA256SUMS.txt, and creates the GitHub Release with
+# that version's CHANGELOG section as notes (a pre-release while the major version is 0).
+# The binary is unsigned until the signed installer ships (VER-16, v1.0.0).
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tag matches Cargo.toml and a dated CHANGELOG heading
+        id: version
+        run: |
+          version="$(scripts/check-version.sh --release "$TAG")"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          major="${version%%.*}"
+          if [ "$major" = "0" ]; then echo "prerelease=true" >> "$GITHUB_OUTPUT"; else echo "prerelease=false" >> "$GITHUB_OUTPUT"; fi
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Binary reports the tagged version
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          out="$(./target/release/stokesfoam.exe --version | tr -d '\r')"
+          echo "stokesfoam.exe --version: $out"
+          if [ "$out" != "stokesfoam v$VERSION" ]; then
+            echo "::error::Expected 'stokesfoam v$VERSION', got '$out'."
+            exit 1
+          fi
+
+      - name: Package zip and checksums
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          name="StokesFOAM-v$VERSION-windows-x64"
+          mkdir -p "dist/$name"
+          cp target/release/stokesfoam.exe README.md CHANGELOG.md "dist/$name/"
+          if [ -f LICENSE ]; then cp LICENSE "dist/$name/"; else echo "::warning::No LICENSE file at the repository root; the zip ships without one."; fi
+          (cd dist && 7z a -tzip "$name.zip" "$name" > /dev/null)
+          echo "ASSET_ZIP=dist/$name.zip" >> "$GITHUB_ENV"
+
+      - name: Set up Python for the user guide
+        if: hashFiles('docs/user-guide/build.py') != ''
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build the user-guide PDF (if the build exists)
+        if: hashFiles('docs/user-guide/build.py') != ''
+        continue-on-error: true
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          python docs/user-guide/build.py
+          pdf="$(find docs/user-guide -name '*.pdf' -newer Cargo.toml -print | head -n 1)"
+          if [ -n "$pdf" ]; then
+            cp "$pdf" "dist/StokesFOAM-v$VERSION-user-guide.pdf"
+            echo "ASSET_PDF=dist/StokesFOAM-v$VERSION-user-guide.pdf" >> "$GITHUB_ENV"
+          else
+            echo "::warning::docs/user-guide/build.py ran but produced no PDF; the release has no user guide."
+          fi
+
+      - name: Checksums
+        run: |
+          cd dist
+          files=("$(basename "$ASSET_ZIP")")
+          if [ -n "${ASSET_PDF:-}" ]; then files+=("$(basename "$ASSET_PDF")"); fi
+          sha256sum "${files[@]}" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Release notes from CHANGELOG.md
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          {
+            scripts/changelog-section.sh "$VERSION"
+            echo
+            echo "---"
+            echo
+            echo "**Download:** \`StokesFOAM-v$VERSION-windows-x64.zip\` (Windows x64; needs WSL2 with OpenFOAM v2406 or OpenFOAM 11)."
+            echo "Verify it with \`SHA256SUMS.txt\`. The binary is not code-signed yet (VER-16, planned for v1.0.0), so Windows SmartScreen may warn on first run."
+          } > dist/release-notes.md
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+          PRERELEASE: ${{ steps.version.outputs.prerelease }}
+        run: |
+          args=(--title "StokesFOAM v$VERSION" --notes-file dist/release-notes.md --verify-tag)
+          if [ "$PRERELEASE" = "true" ]; then args+=(--prerelease); fi
+          assets=("$ASSET_ZIP" dist/SHA256SUMS.txt)
+          if [ -n "${ASSET_PDF:-}" ]; then assets+=("$ASSET_PDF"); fi
+          gh release create "$TAG" "${assets[@]}" "${args[@]}"

@@ -327,11 +327,19 @@ git add <files> && git commit -m "feat: ..."       # Commit after verification
 
 ## Release Protocol
 
-**Prerequisites:** Must be on `develop` branch with a clean working tree.
+Full policy: [`docs/release-process.md`](docs/release-process.md) — version plan (v0.1.0 =
+Phases 0–2, one minor per phase, v1.0.0 = Phase 9), bump rules, the release checklist, the
+hotfix flow, and how every PR records its change (`[Unreleased]` entry or the `changelog: skip`
+label). Each release has a "Release vX.Y.Z" tracking issue (label `release`).
+
+**Prerequisites:** Must be on `develop` branch with a clean working tree, and the gates in
+`docs/release-process.md` passed.
 
 **Steps:**
 
-1. **Finalize CHANGELOG** — Change `## [X.Y.Z] — UNDER DEVELOPMENT` → `## [X.Y.Z] — YYYY-MM-DD` in `CHANGELOG.md`
+1. **Finalize CHANGELOG** — Move `[Unreleased]` entries into `## [X.Y.Z]` and change
+   `## [X.Y.Z] — UNDER DEVELOPMENT` → `## [X.Y.Z] — YYYY-MM-DD` in `CHANGELOG.md`; run
+   `scripts/check-version.sh`
    - Commit: `chore: release vX.Y.Z`
 
 2. **Merge to `main`**
@@ -351,7 +359,7 @@ git add <files> && git commit -m "feat: ..."       # Commit after verification
    ```
 
 5. **Post-release version bump** (on `develop`)
-   - Bump the version in `Cargo.toml [package.version]` → next version
+   - Bump the version in `Cargo.toml [workspace.package] version` → next version
    - Add `## [X.Y+1.0] — UNDER DEVELOPMENT` to `CHANGELOG.md`
    - Commit: `chore: bump version for next development cycle`
 
@@ -359,6 +367,8 @@ git add <files> && git commit -m "feat: ..."       # Commit after verification
    ```bash
    git push origin main && git push origin develop && git push origin vX.Y.Z
    ```
+   Pushing the tag runs `.github/workflows/release.yml`, which builds, packages and publishes the
+   GitHub Release (pre-release while the major version is 0).
 
 **Note:** CI is GitHub Actions (`.github/workflows/ci.yml`, added by Epic mVeMcNZ): fmt, clippy,
 and test on `windows-latest` (cargo-cached) for every non-draft pull request and every push to
